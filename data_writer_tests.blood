@@ -1,0 +1,555 @@
+/// Unit tests for zero-allocation fixed & `UNLIMITED` record variable decoding,
+/// `VarI8Iter`/`VarCharIter`/`VarI16Iter`/`VarI32Iter`/`VarF32Iter`/`VarF64Iter`,
+/// `read_*_into`, Unidata NetCDF-3 §2.2 single-record-variable unpadded layout,
+/// canonical `NC_FILL_*` defaults, and byte-exact parity with Unidata `libnetcdf-c`.
+namespace netcdf_cdf
+
+@overflow(wrap)
+priv fn fnv1a_bytes(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let p: u64 = 0x0100_0000_01b3u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()) * p
+        i += 1u64
+    }
+    h
+}
+
+test "byte_exact_parity_with_unidata_libnetcdf_reference_files" {
+    // 1. zero_sized_unlimited_dim.nc (52 bytes, fnv1a = 0xc53826ddd2bfe877)
+    let w0: NetCdfWriter = NetCdfWriter.classic()
+    let _ = w0.add_unlimited_dim("unlim_dim", 0u32)?
+    let b0: Vec<u8> = w0.finish()?
+    assert b0.len() == 52u64
+    assert fnv1a_bytes(b0.view_of()) == 0xc538_26dd_d2bf_e877u64
+
+    // 2. temp_3D_classic_light.nc (324 bytes, fnv1a = 0x479e058193c06f96)
+    let w1: NetCdfWriter = NetCdfWriter.classic()
+    let lat: u32 = w1.add_dim("latitude", 3u32)?
+    let lon: u32 = w1.add_dim("longitude", 4u32)?
+    let vlat: u32 = w1.add_var("latitude", .Float, [lat])?
+    let vlon: u32 = w1.add_var("longitude", .Float, [lon])?
+    let vtmp: u32 = w1.add_var("temperature", .Double, [lat, lon])?
+    w1.set_var_f32(vlat, [0.0f32, 1.0f32, 2.0f32])?
+    w1.set_var_f32(vlon, [0.0f32, 1.0f32, 2.0f32, 3.0f32])?
+    w1.set_var_f64(
+        vtmp,
+        [0.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64, 9.0f64, 10.0f64, 11.0f64],
+    )?
+    let b1: Vec<u8> = w1.finish()?
+    assert b1.len() == 324u64
+    assert fnv1a_bytes(b1.view_of()) == 0x479e_0581_93c0_6f96u64
+
+    // 3. scalar_vars.nc (324 bytes, fnv1a = 0xe8d81cae75ba4347)
+    let w2: NetCdfWriter = NetCdfWriter.classic()
+    let s0: u32 = w2.add_var("scalar_value_i8", .Byte, [])?
+    let s1: u32 = w2.add_var("scalar_value_u8", .Char, [])?
+    let s2: u32 = w2.add_var("scalar_value_i16", .Short, [])?
+    let s3: u32 = w2.add_var("scalar_value_i32", .Int, [])?
+    let s4: u32 = w2.add_var("scalar_value_f32", .Float, [])?
+    let s5: u32 = w2.add_var("scalar_value_f64", .Double, [])?
+    w2.set_var_i8(s0, [42i8])?
+    w2.set_var_chars(s1, [42u8])?
+    w2.set_var_i16(s2, [42i16])?
+    w2.set_var_i32(s3, [42i32])?
+    w2.set_var_f32(s4, [42.0f32])?
+    w2.set_var_f64(s5, [42.0f64])?
+    let b2: Vec<u8> = w2.finish()?
+    assert b2.len() == 324u64
+    assert fnv1a_bytes(b2.view_of()) == 0xe8d8_1cae_75ba_4347u64
+
+    // 4. nc_fill_values.nc (340 bytes, fnv1a = 0x81c1df7608b4a1d4)
+    let w3: NetCdfWriter = NetCdfWriter.classic()
+    let _ = w3.add_var("nc_fill_value_i8", .Byte, [])?
+    let _ = w3.add_var("nc_fill_value_u8", .Char, [])?
+    let _ = w3.add_var("nc_fill_value_i16", .Short, [])?
+    let _ = w3.add_var("nc_fill_value_i32", .Int, [])?
+    let _ = w3.add_var("nc_fill_value_f32", .Float, [])?
+    let _ = w3.add_var("nc_fill_value_f64", .Double, [])?
+    let b3: Vec<u8> = w3.finish()?
+    assert b3.len() == 340u64
+    assert fnv1a_bytes(b3.view_of()) == 0x81c1_df76_08b4_a1d4u64
+
+    // Verify reading back all 6 default fill values
+    let vf: NetCdfView = NetCdfView.parse(b3.view_of())?
+    let o0: [i8; 1] = [0i8]
+    let o1: [u8; 1] = [99u8]
+    let o2: [i16; 1] = [0i16]
+    let o3: [i32; 1] = [0i32]
+    let o4: [f32; 1] = [0.0f32]
+    let o5: [f64; 1] = [0.0f64]
+    assert vf.read_i8_into("nc_fill_value_i8", mut o0)? == 1u64
+    assert vf.read_chars("nc_fill_value_u8", mut o1)? == 1u64
+    assert vf.read_i16_into("nc_fill_value_i16", mut o2)? == 1u64
+    assert vf.read_i32_into("nc_fill_value_i32", mut o3)? == 1u64
+    assert vf.read_f32_into("nc_fill_value_f32", mut o4)? == 1u64
+    assert vf.read_f64_into("nc_fill_value_f64", mut o5)? == 1u64
+    assert o0[0u64] == NC_FILL_BYTE
+    assert o1[0u64] == NC_FILL_CHAR
+    assert o2[0u64] == NC_FILL_SHORT
+    assert o3[0u64] == NC_FILL_INT
+    assert o4[0u64].to_bits() == nc_fill_f32().to_bits()
+    assert o5[0u64].to_bits() == nc_fill_f64().to_bits()
+}
+
+test "fixed_and_multi_record_vars_all_6_types_cdf1_and_cdf2" {
+    let ver_i: u32 = 0u32
+    while ver_i < 2u32 {
+        let ver: NcVersion = if ver_i == 0u32 { .Classic } else { .Offset64Bit }
+        let w: NetCdfWriter = NetCdfWriter.new(ver)
+        let d_lat: u32 = w.add_dim("lat", 2u32)?
+        let d_lon: u32 = w.add_dim("lon", 3u32)?
+        let d_time: u32 = w.add_unlimited_dim("time", 3u32)?
+
+        // Fixed variables of odd/even sizes across all 6 types
+        let fx_i8: u32 = w.add_var("fx_i8", .Byte, [d_lon])?         // 3B -> pad 1B
+        let fx_ch: u32 = w.add_var("fx_ch", .Char, [d_lon])?         // 3B -> pad 1B
+        let fx_i16: u32 = w.add_var("fx_i16", .Short, [d_lon])?      // 6B -> pad 2B
+        let fx_i32: u32 = w.add_var("fx_i32", .Int, [d_lat])?        // 8B
+        let fx_f32: u32 = w.add_var("fx_f32", .Float, [d_lat])?      // 8B
+        let fx_f64: u32 = w.add_var("fx_f64", .Double, [d_lat])?     // 16B
+
+        // Record variables across all 6 types (multi-record: each slab 4B padded!)
+        let rc_i8: u32 = w.add_var("rc_i8", .Byte, [d_time, d_lon])?      // 3B -> 4B
+        let rc_ch: u32 = w.add_var("rc_ch", .Char, [d_time, d_lon])?      // 3B -> 4B
+        let rc_i16: u32 = w.add_var("rc_i16", .Short, [d_time, d_lon])?   // 6B -> 8B
+        let rc_i32: u32 = w.add_var("rc_i32", .Int, [d_time, d_lat])?     // 8B -> 8B
+        let rc_f32: u32 = w.add_var("rc_f32", .Float, [d_time, d_lat])?   // 8B -> 8B
+        let rc_f64: u32 = w.add_var("rc_f64", .Double, [d_time])?         // 8B -> 8B
+
+        w.add_var_attr_char(rc_f32, "units", "degC")?
+        w.add_var_attr_f32(rc_f32, "scale_factor", [0.01f32])?
+
+        w.set_var_i8(fx_i8, [-128i8, 0i8, 127i8])?
+        w.set_var_chars(fx_ch, "ABC")?
+        w.set_var_i16(fx_i16, [-32000i16, 123i16, 32000i16])?
+        w.set_var_i32(fx_i32, [-1000000i32, 2000000i32])?
+        w.set_var_f32(fx_f32, [-90.0f32, 90.0f32])?
+        w.set_var_f64(fx_f64, [-180.5f64, 180.5f64])?
+
+        w.set_var_i8(rc_i8, [1i8, 2i8, 3i8, -4i8, -5i8, -6i8, 7i8, 8i8, 9i8])?
+        w.set_var_chars(rc_ch, "abcdefghi")?
+        w.set_var_i16(rc_i16, [10i16, 20i16, 30i16, 40i16, 50i16, 60i16, -70i16, -80i16, -90i16])?
+        w.set_var_i32(rc_i32, [100i32, 200i32, 300i32, 400i32, -500i32, -600i32])?
+        w.set_var_f32(rc_f32, [1.25f32, -2.5f32, 3.75f32, -0.0f32, 100.5f32, 250.0f32])?
+        w.set_var_f64(rc_f64, [1000.0f64, 2000.25f64, 3000.5f64])?
+
+        let raw: Vec<u8> = w.finish()?
+        let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+        assert v.version() == ver
+        assert v.numrecs() == 3u64
+        assert v.record_var_count() == 6u32
+        assert !v.is_single_unpadded_record_var()
+        // recsize = 4 + 4 + 8 + 8 + 8 + 8 = 40
+        assert v.record_size() == 40u64
+        assert v.padded_record_size() == 40u64
+
+        // Fixed zero-copy slice check
+        let .Some(vch) = v.find_var("fx_ch") else { assert false; return }
+        assert slice_eq(vch.chars_slice()?, "ABC")
+
+        // Verify record var attributes
+        let .Some(vrf32) = v.find_var("rc_f32") else { assert false; return }
+        assert vrf32.attr_count == 2u32
+        let .Some(au) = vrf32.find_attr("units") else { assert false; return }
+        assert slice_eq(au.as_chars()?, "degC")
+        let .Some(asf) = vrf32.find_attr("scale_factor") else { assert false; return }
+        assert asf.get_f32(0u64)?.to_bits() == 0.01f32.to_bits()
+
+        // Verify record var decoding via BOTH read_*_into AND Var*Iter (next + get)
+        let ri8_dst: [i8; 9] = [0i8; 9]
+        assert v.read_i8_into("rc_i8", mut ri8_dst)? == 9u64
+        assert ri8_dst[0u64] == 1i8 && ri8_dst[3u64] == -4i8 && ri8_dst[8u64] == 9i8
+        let .Some(vr_i8) = v.find_var("rc_i8") else { assert false; return }
+        let it_i8: VarI8Iter = vr_i8.iter_i8()?
+        let k: u64 = 0u64
+        while k < 9u64 {
+            assert it_i8.get(k)? == ri8_dst[k]
+            let .Some(x) = it_i8.next() else { assert false; return }
+            assert x == ri8_dst[k]
+            k += 1u64
+        }
+        assert it_i8.next() is .None
+
+        let rch_dst: [u8; 9] = [0u8; 9]
+        assert v.read_chars("rc_ch", mut rch_dst)? == 9u64
+        assert slice_eq(rch_dst, "abcdefghi")
+        let .Some(vr_ch) = v.find_var("rc_ch") else { assert false; return }
+        let it_ch: VarCharIter = vr_ch.iter_chars()?
+        assert it_ch.get(4u64)? == 101u8 // 'e'
+
+        let ri16_dst: [i16; 9] = [0i16; 9]
+        assert v.read_i16_into("rc_i16", mut ri16_dst)? == 9u64
+        assert ri16_dst[6u64] == -70i16 && ri16_dst[8u64] == -90i16
+        let .Some(vr_i16) = v.find_var("rc_i16") else { assert false; return }
+        let it_i16: VarI16Iter = vr_i16.iter_i16()?
+        assert it_i16.get(7u64)? == -80i16
+
+        let ri32_dst: [i32; 6] = [0i32; 6]
+        assert v.read_i32_into("rc_i32", mut ri32_dst)? == 6u64
+        assert ri32_dst[4u64] == -500i32
+        let .Some(vr_i32) = v.find_var("rc_i32") else { assert false; return }
+        let it_i32: VarI32Iter = vr_i32.iter_i32()?
+        assert it_i32.get(5u64)? == -600i32
+
+        let rf32_dst: [f32; 6] = [0.0f32; 6]
+        assert v.read_f32_into("rc_f32", mut rf32_dst)? == 6u64
+        assert rf32_dst[3u64].to_bits() == (-0.0f32).to_bits()
+        assert rf32_dst[5u64].to_bits() == 250.0f32.to_bits()
+        let it_f32: VarF32Iter = vrf32.iter_f32()?
+        assert it_f32.get(2u64)?.to_bits() == 3.75f32.to_bits()
+
+        let rf64_dst: [f64; 3] = [0.0f64; 3]
+        assert v.read_f64_into("rc_f64", mut rf64_dst)? == 3u64
+        assert rf64_dst[1u64].to_bits() == 2000.25f64.to_bits()
+        let .Some(vr_f64) = v.find_var("rc_f64") else { assert false; return }
+        let it_f64: VarF64Iter = vr_f64.iter_f64()?
+        assert it_f64.get(2u64)?.to_bits() == 3000.5f64.to_bits()
+
+        // Per-record direct reader check
+        let rec1_f32: [f32; 2] = [0.0f32; 2]
+        assert vrf32.read_record_f32_into(1u64, mut rec1_f32)? == 2u64
+        assert rec1_f32[0u64].to_bits() == 3.75f32.to_bits()
+        assert rec1_f32[1u64].to_bits() == (-0.0f32).to_bits()
+
+        ver_i += 1u32
+    }
+}
+
+test "single_record_var_unpadded_unidata_spec_section_2_2" {
+    // Case A: Single NC_BYTE record var (1 byte per record, 5 records -> 5 bytes total, NO padding!)
+    let wb: NetCdfWriter = NetCdfWriter.classic()
+    let tb: u32 = wb.add_unlimited_dim("t", 5u32)?
+    let vb: u32 = wb.add_var("flags", .Byte, [tb])?
+    wb.set_var_i8(vb, [10i8, -20i8, 30i8, -40i8, 50i8])?
+    let raw_b: Vec<u8> = wb.finish()?
+
+    let view_b: NetCdfView = NetCdfView.parse(raw_b.view_of())?
+    assert view_b.record_var_count() == 1u32
+    assert view_b.is_single_unpadded_record_var()
+    assert view_b.record_size() == 1u64
+    assert view_b.padded_record_size() == 4u64
+    let .Some(var_b) = view_b.find_var("flags") else { assert false; return }
+    assert var_b.vsize == 4u32 // header vsize MUST still be 4-byte padded per Unidata §2.2!
+    assert var_b.record_stride == 1u64
+    assert raw_b.len() == view_b.header_end() + 5u64
+    let out_b: [i8; 5] = [0i8; 5]
+    assert var_b.read_i8_into(mut out_b)? == 5u64
+    assert out_b[0u64] == 10i8 && out_b[1u64] == -20i8 && out_b[4u64] == 50i8
+    let it_b: VarI8Iter = var_b.iter_i8()?
+    assert it_b.get(3u64)? == -40i8
+
+    // Case B: Single NC_CHAR record var (3 bytes per record, 4 records, STREAMING = 0xFFFFFFFF!)
+    let wc: NetCdfWriter = NetCdfWriter.offset64()
+    let tc: u32 = wc.add_unlimited_dim("t", 4u32)?
+    let sc: u32 = wc.add_dim("s", 3u32)?
+    let vc: u32 = wc.add_var("tag", .Char, [tc, sc])?
+    wc.set_var_chars(vc, "AAABBBCCCDDD")?
+    wc.set_streaming(true)
+    let raw_c: Vec<u8> = wc.finish()?
+
+    let view_c: NetCdfView = NetCdfView.parse(raw_c.view_of())?
+    assert view_c.is_streaming()
+    assert view_c.is_single_unpadded_record_var()
+    assert view_c.record_size() == 3u64
+    assert view_c.padded_record_size() == 4u64
+    assert view_c.numrecs() == 4u64
+    let out_c: [u8; 12] = [0u8; 12]
+    assert view_c.read_chars("tag", mut out_c)? == 12u64
+    assert slice_eq(out_c, "AAABBBCCCDDD")
+
+    // Case C: Single NC_SHORT record var (3 shorts = 6 bytes per record, 3 records -> 18 bytes!)
+    let ws: NetCdfWriter = NetCdfWriter.classic()
+    let ts: u32 = ws.add_unlimited_dim("t", 3u32)?
+    let xs: u32 = ws.add_dim("x", 3u32)?
+    let vs: u32 = ws.add_var("samples", .Short, [ts, xs])?
+    ws.set_var_i16(vs, [1i16, 2i16, 3i16, 4i16, 5i16, 6i16, 7i16, 8i16, 9i16])?
+    let raw_s: Vec<u8> = ws.finish()?
+
+    let view_s: NetCdfView = NetCdfView.parse(raw_s.view_of())?
+    assert view_s.is_single_unpadded_record_var()
+    assert view_s.record_size() == 6u64
+    assert view_s.padded_record_size() == 8u64
+    assert raw_s.len() == view_s.header_end() + 18u64
+    let .Some(var_s) = view_s.find_var("samples") else { assert false; return }
+    assert var_s.vsize == 8u32
+    let it_s: VarI16Iter = var_s.iter_i16()?
+    let idx: u64 = 0u64
+    while idx < 9u64 {
+        let .Some(val) = it_s.next() else { assert false; return }
+        assert val == (idx + 1u64).to_i16()
+        assert it_s.get(idx)? == (idx + 1u64).to_i16()
+        idx += 1u64
+    }
+
+    // Case D: Two NC_BYTE record vars -> BOTH MUST be 4-byte padded (record_size = 8)!
+    let w2: NetCdfWriter = NetCdfWriter.classic()
+    let t2: u32 = w2.add_unlimited_dim("t", 3u32)?
+    let va: u32 = w2.add_var("a", .Byte, [t2])?
+    let vb2: u32 = w2.add_var("b", .Byte, [t2])?
+    w2.set_var_i8(va, [1i8, 2i8, 3i8])?
+    w2.set_var_i8(vb2, [10i8, 20i8, 30i8])?
+    let raw_2: Vec<u8> = w2.finish()?
+    let view_2: NetCdfView = NetCdfView.parse(raw_2.view_of())?
+    assert !view_2.is_single_unpadded_record_var()
+    assert view_2.record_size() == 8u64
+    assert raw_2.len() == view_2.header_end() + 24u64
+    let oa: [i8; 3] = [0i8; 3]
+    let ob: [i8; 3] = [0i8; 3]
+    assert view_2.read_i8_into("a", mut oa)? == 3u64
+    assert view_2.read_i8_into("b", mut ob)? == 3u64
+    assert oa[0u64] == 1i8 && oa[1u64] == 2i8 && oa[2u64] == 3i8
+    assert ob[0u64] == 10i8 && ob[1u64] == 20i8 && ob[2u64] == 30i8
+}
+
+test "partial_record_writes_preserve_nc_fill_defaults" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    let t: u32 = w.add_unlimited_dim("t", 3u32)?
+    let x: u32 = w.add_dim("x", 2u32)?
+    let vi32: u32 = w.add_var("v_i32", .Int, [t, x])?
+    let vf32: u32 = w.add_var("v_f32", .Float, [t, x])?
+    let vf64: u32 = w.add_var("v_f64", .Double, [t])?
+
+    // Write only record 0 and record 2; record 1 must hold default NC_FILL_*
+    w.set_var_record_i32(vi32, 0u32, [10i32, 11i32])?
+    w.set_var_record_i32(vi32, 2u32, [30i32, 31i32])?
+    w.set_var_record_f32(vf32, 1u32, [2.5f32, -3.5f32])?
+    w.set_var_record_f64(vf64, 2u32, [99.75f64])?
+
+    let raw: Vec<u8> = w.finish()?
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+
+    let o32: [i32; 6] = [0i32; 6]
+    assert v.read_i32_into("v_i32", mut o32)? == 6u64
+    assert o32[0u64] == 10i32 && o32[1u64] == 11i32
+    assert o32[2u64] == NC_FILL_INT && o32[3u64] == NC_FILL_INT
+    assert o32[4u64] == 30i32 && o32[5u64] == 31i32
+
+    let of32: [f32; 6] = [0.0f32; 6]
+    assert v.read_f32_into("v_f32", mut of32)? == 6u64
+    assert of32[0u64].to_bits() == nc_fill_f32().to_bits()
+    assert of32[2u64].to_bits() == 2.5f32.to_bits()
+    assert of32[3u64].to_bits() == (-3.5f32).to_bits()
+    assert of32[5u64].to_bits() == nc_fill_f32().to_bits()
+
+    let of64: [f64; 3] = [0.0f64; 3]
+    assert v.read_f64_into("v_f64", mut of64)? == 3u64
+    assert of64[0u64].to_bits() == nc_fill_f64().to_bits()
+    assert of64[1u64].to_bits() == nc_fill_f64().to_bits()
+    assert of64[2u64].to_bits() == 99.75f64.to_bits()
+}
+
+test "writer_and_reader_validation_error_paths" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    let r_z: Result<u32, NetCdfError> = try { w.add_dim("z", 0u32)? }
+    assert r_z == .Err(.ZeroFixedDimension)
+    let r_big: Result<u32, NetCdfError> = try { w.add_dim("big", NC_MAX_DIM_SIZE + 1u32)? }
+    assert r_big is .Err(.DimensionTooLarge { .. })
+
+    let dx: u32 = w.add_dim("x", 4u32)?
+    let r_dup: Result<u32, NetCdfError> = try { w.add_dim("x", 4u32)? }
+    assert r_dup == .Err(.DuplicateName)
+
+    let dt: u32 = w.add_unlimited_dim("t", 2u32)?
+    let r_u2: Result<u32, NetCdfError> = try { w.add_unlimited_dim("t2", 1u32)? }
+    assert r_u2 is .Err(.MultipleUnlimitedDimensions { .. })
+
+    let r_ord: Result<u32, NetCdfError> = try { w.add_var("bad", .Int, [dx, dt])? }
+    assert r_ord is .Err(.UnlimitedDimNotFirst { .. })
+
+    let vf: u32 = w.add_var("vf", .Float, [dx])?
+    let r_tm: Result<(), NetCdfError> = try { w.set_var_i32(vf, [1i32, 2i32, 3i32, 4i32])? }
+    assert r_tm == .Err(.TypeMismatch { expected: .Int, actual: .Float })
+    let r_lm: Result<(), NetCdfError> = try { w.set_var_f32(vf, [1.0f32, 2.0f32])? }
+    assert r_lm == .Err(.DataLengthMismatch { expected: 4u64, actual: 2u64 })
+    let r_nr: Result<(), NetCdfError> = try { w.set_var_record_f32(vf, 0u32, [1.0f32, 2.0f32, 3.0f32, 4.0f32])? }
+    assert r_nr == .Err(.NotRecordVariable)
+
+    w.set_var_f32(vf, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let raw: Vec<u8> = w.finish()?
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+
+    let tiny: [f32; 2] = [0.0f32; 2]
+    let r_bs: Result<u64, NetCdfError> = try { v.read_f32_into("vf", mut tiny)? }
+    assert r_bs == .Err(.BufferTooSmall { needed: 4u64, provided: 2u64 })
+
+    let wrong: [i32; 4] = [0i32; 4]
+    let r_rtm: Result<u64, NetCdfError> = try { v.read_i32_into("vf", mut wrong)? }
+    assert r_rtm == .Err(.TypeMismatch { expected: .Int, actual: .Float })
+
+    let r_nf: Result<u64, NetCdfError> = try { v.read_i32_into("missing", mut wrong)? }
+    assert r_nf == .Err(.VariableNotFound)
+}
+
+test "byte_exact_parity_unidata_3d_classic_64bit_and_partial_fill" {
+    // 1. Reconstruct Unidata temp_3D_classic.nc (2332 bytes, fnv1a = 0x3424aa6421ecd979)
+    //    and temp_3D_64bit_offset.nc (2372 bytes, fnv1a = 0x4f1b0c355a2b193e)
+    let pass: u32 = 0u32
+    while pass < 2u32 {
+        let ver: NcVersion = if pass == 0u32 { .Classic } else { .Offset64Bit }
+        let title: [u8] = if pass == 0u32 {
+            "Example of NETCDF3_CLASSIC file"
+        } else {
+            "Example of NETCDF3_64BIT_OFFSET file"
+        }
+        let w: NetCdfWriter = NetCdfWriter.new(ver)
+        w.add_global_attr_char("title", title)?
+        w.add_global_attr_char("Conventions", "CF-1.8")?
+
+        let d_lat: u32 = w.add_dim("latitude", 3u32)?
+        let d_lon: u32 = w.add_dim("longitude", 5u32)?
+        let d_time: u32 = w.add_unlimited_dim("time", 2u32)?
+
+        let v_lat: u32 = w.add_var("latitude", .Float, [d_lat])?
+        w.add_var_attr_char(v_lat, "standard_name", "latitude")?
+        w.add_var_attr_char(v_lat, "long_name", "LATITUDE")?
+        w.add_var_attr_char(v_lat, "units", "degrees_north")?
+        w.add_var_attr_char(v_lat, "axis", "Y")?
+        w.set_var_f32(v_lat, [0.0f32, 0.5f32, 1.0f32])?
+
+        let v_lon: u32 = w.add_var("longitude", .Float, [d_lon])?
+        w.add_var_attr_char(v_lon, "standard_name", "longitude")?
+        w.add_var_attr_char(v_lon, "long_name", "LONGITUDE")?
+        w.add_var_attr_char(v_lon, "units", "degrees_east")?
+        w.add_var_attr_char(v_lon, "axis", "X")?
+        w.set_var_f32(v_lon, [0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32])?
+
+        let v_time: u32 = w.add_var("time", .Float, [d_time])?
+        w.add_var_attr_char(v_time, "standard_name", "time")?
+        w.add_var_attr_char(v_time, "long_name", "TIME")?
+        w.add_var_attr_char(v_time, "units", "hours since 1970-01-01 00:00:00")?
+        w.add_var_attr_char(v_time, "calendar", "gregorian")?
+        w.add_var_attr_char(v_time, "axis", "T")?
+        w.set_var_f32(v_time, [438300.0f32, 438324.0f32])?
+
+        let vi8: u32 = w.add_var("temperature_i8", .Byte, [d_time, d_lat, d_lon])?
+        let vu8: u32 = w.add_var("temperature_u8", .Char, [d_time, d_lat, d_lon])?
+        let vi16: u32 = w.add_var("temperature_i16", .Short, [d_time, d_lat, d_lon])?
+        let vi32: u32 = w.add_var("temperature_i32", .Int, [d_time, d_lat, d_lon])?
+        let vf32: u32 = w.add_var("temperature_f32", .Float, [d_time, d_lat, d_lon])?
+        let vf64: u32 = w.add_var("temperature_f64", .Double, [d_time, d_lat, d_lon])?
+
+        let tvars: [u32; 6] = [vi8, vu8, vi16, vi32, vf32, vf64]
+        let ti: u64 = 0u64
+        while ti < 6u64 {
+            w.add_var_attr_char(tvars[ti], "standard_name", "air_temperature")?
+            w.add_var_attr_char(tvars[ti], "long_name", "TEMPERATURE")?
+            w.add_var_attr_char(tvars[ti], "units", "Celsius")?
+            ti += 1u64
+        }
+
+        let d_i8: [i8; 30] = [0i8; 30]
+        let d_u8: [u8; 30] = [0u8; 30]
+        let d_i16: [i16; 30] = [0i16; 30]
+        let d_i32: [i32; 30] = [0i32; 30]
+        let d_f32: [f32; 30] = [0.0f32; 30]
+        let d_f64: [f64; 30] = [0.0f64; 30]
+        let k: u64 = 0u64
+        while k < 30u64 {
+            d_i8[k] = k.to_i8()
+            d_u8[k] = k.to_u8()
+            d_i16[k] = k.to_i16()
+            d_i32[k] = k.to_i32()
+            d_f32[k] = k.to_i32().to_f32()
+            d_f64[k] = k.to_i32().to_f64()
+            k += 1u64
+        }
+        w.set_var_i8(vi8, d_i8)?
+        w.set_var_chars(vu8, d_u8)?
+        w.set_var_i16(vi16, d_i16)?
+        w.set_var_i32(vi32, d_i32)?
+        w.set_var_f32(vf32, d_f32)?
+        w.set_var_f64(vf64, d_f64)?
+
+        let raw: Vec<u8> = w.finish()?
+        if pass == 0u32 {
+            assert raw.len() == 2332u64
+            assert fnv1a_bytes(raw.view_of()) == 0x3424_aa64_21ec_d979u64
+        } else {
+            assert raw.len() == 2372u64
+            assert fnv1a_bytes(raw.view_of()) == 0x4f1b_0c35_5a2b_193eu64
+        }
+        pass += 1u32
+    }
+
+    // 2. Reconstruct containing_default_fill_values.nc (432 bytes, fnv1a = 0xc2f4689e3cb2311d)
+    let wf: NetCdfWriter = NetCdfWriter.classic()
+    let d0: u32 = wf.add_unlimited_dim("dimension_0", 3u32)?
+    let vd: u32 = wf.add_var("dimension_0", .Int, [d0])?
+    let v0: u32 = wf.add_var("var_i8", .Byte, [d0])?
+    let v1: u32 = wf.add_var("var_u8", .Char, [d0])?
+    let v2: u32 = wf.add_var("var_i16", .Short, [d0])?
+    let v3: u32 = wf.add_var("var_i32", .Int, [d0])?
+    let v4: u32 = wf.add_var("var_f32", .Float, [d0])?
+    let v5: u32 = wf.add_var("var_f64", .Double, [d0])?
+    wf.set_var_i32(vd, [1i32, 2i32, 3i32])?
+    wf.set_var_record_i8(v0, 0u32, [1i8])?
+    wf.set_var_record_i8(v0, 2u32, [3i8])?
+    wf.set_var_record_chars(v1, 0u32, [1u8])?
+    wf.set_var_record_chars(v1, 2u32, [3u8])?
+    wf.set_var_record_i16(v2, 0u32, [1i16])?
+    wf.set_var_record_i16(v2, 2u32, [3i16])?
+    wf.set_var_record_i32(v3, 0u32, [1i32])?
+    wf.set_var_record_i32(v3, 2u32, [3i32])?
+    wf.set_var_record_f32(v4, 0u32, [1.0f32])?
+    wf.set_var_record_f32(v4, 2u32, [3.0f32])?
+    wf.set_var_record_f64(v5, 0u32, [1.0f64])?
+    wf.set_var_record_f64(v5, 2u32, [3.0f64])?
+    let bf: Vec<u8> = wf.finish()?
+    assert bf.len() == 432u64
+    assert fnv1a_bytes(bf.view_of()) == 0xc2f4_689e_3cb2_311du64
+}
+
+test "raw_bytes_per_record_readers_and_oob_checks" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    let dt: u32 = w.add_unlimited_dim("t", 2u32)?
+    let dx: u32 = w.add_dim("x", 2u32)?
+    let vf: u32 = w.add_var("fx", .Short, [dx])?
+    let vr_b: u32 = w.add_var("rb", .Byte, [dt, dx])?
+    let vr_c: u32 = w.add_var("rc", .Char, [dt, dx])?
+    let vr_s: u32 = w.add_var("rs", .Short, [dt, dx])?
+    let vr_i: u32 = w.add_var("ri", .Int, [dt, dx])?
+    let vr_d: u32 = w.add_var("rd", .Double, [dt, dx])?
+
+    w.set_var_i16(vf, [0x0102i16, 0x0304i16])?
+    w.set_var_i8(vr_b, [1i8, 2i8, 3i8, 4i8])?
+    w.set_var_chars(vr_c, "WXYZ")?
+    w.set_var_i16(vr_s, [10i16, 20i16, 30i16, 40i16])?
+    w.set_var_i32(vr_i, [100i32, 200i32, 300i32, 400i32])?
+    w.set_var_f64(vr_d, [1.5f64, 2.5f64, 3.5f64, 4.5f64])?
+
+    let raw: Vec<u8> = w.finish()?
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+
+    let .Some(v_fx) = v.find_var("fx") else { assert false; return }
+    let fx_raw: [u8] = v_fx.raw_fixed_bytes()?
+    assert fx_raw.len() == 4u64 && fx_raw[0u64] == 1u8 && fx_raw[3u64] == 4u8
+    assert v_fx.raw_record_bytes(0u64)?.len() == 4u64
+
+    let .Some(v_rb) = v.find_var("rb") else { assert false; return }
+    let .Some(v_rc) = v.find_var("rc") else { assert false; return }
+    let .Some(v_rs) = v.find_var("rs") else { assert false; return }
+    let .Some(v_ri) = v.find_var("ri") else { assert false; return }
+    let .Some(v_rd) = v.find_var("rd") else { assert false; return }
+
+    // Calling raw_fixed_bytes on a record var fails with NotFixedVariable
+    let r_nf: Result<[u8], NetCdfError> = try { v_rb.raw_fixed_bytes()? }
+    assert r_nf is .Err(.NotFixedVariable)
+
+    // Record 1 reads for all remaining types
+    let ob: [i8; 2] = [0i8; 2]
+    let oc: [u8; 2] = [0u8; 2]
+    let os: [i16; 2] = [0i16; 2]
+    let oi: [i32; 2] = [0i32; 2]
+    let od: [f64; 2] = [0.0f64; 2]
+    assert v_rb.read_record_i8_into(1u64, mut ob)? == 2u64 && ob[0u64] == 3i8 && ob[1u64] == 4i8
+    assert v_rc.read_record_chars(1u64, mut oc)? == 2u64 && slice_eq(oc, "YZ")
+    assert v_rs.read_record_i16_into(1u64, mut os)? == 2u64 && os[0u64] == 30i16 && os[1u64] == 40i16
+    assert v_ri.read_record_i32_into(1u64, mut oi)? == 2u64 && oi[0u64] == 300i32 && oi[1u64] == 400i32
+    assert v_rd.read_record_f64_into(1u64, mut od)? == 2u64 && od[1u64].to_bits() == 4.5f64.to_bits()
+
+    // Out of bounds record index fails cleanly
+    let r_oob: Result<u64, NetCdfError> = try { v_rb.read_record_i8_into(2u64, mut ob)? }
+    assert r_oob == .Err(.RecordIndexOutOfBounds { record: 2u64, num_records: 2u64 })
+}

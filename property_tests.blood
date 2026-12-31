@@ -1,0 +1,380 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs covering `NetCdfView`, `DimIter`,
+/// `AttrIter`, `VarIter`, `DimIdIter`, all 6 typed iterators (`VarI8Iter`..`VarF64Iter`),
+/// and direct `read_*_into` for both fixed and `UNLIMITED` record variables (CDF-1 & CDF-2),
+/// plus `std.Tape` round-trip property tests and zero-trap fuzzing.
+namespace netcdf_cdf
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_dataset_walk(buf: [u8]) -> u64 fails { NetCdfError } {
+    let view: NetCdfView = NetCdfView.parse(buf)?
+    let acc: u64 = view.version().to_raw().to_u64()
+        + view.numrecs()
+        + view.record_size()
+        + view.padded_record_size()
+        + view.dim_count().to_u64()
+        + view.global_attr_count().to_u64()
+        + view.var_count().to_u64()
+
+    // Dimensions
+    let dit: DimIter = view.dims()
+    loop {
+        let .Some(d) = dit.next() else { break }
+        acc = acc + d.id.to_u64() + d.len + d.name.len()
+        let i: u64 = 0u64
+        while i < d.name.len() {
+            acc = acc + d.name[i].to_u64()
+            i += 1u64
+        }
+    }
+
+    // Global attributes (all 6 types)
+    let git: AttrIter = view.global_attrs()
+    loop {
+        let .Some(a) = git.next() else { break }
+        acc = acc + a.nc_type.to_raw().to_u64() + a.len.to_u64() + a.name.len()
+        let k: u64 = 0u64
+        while k < a.len.to_u64() {
+            let bits: u64 = match a.nc_type {
+                .Byte => a.get_i8(k)?.to_u8().to_u64(),
+                .Char => a.get_u8(k)?.to_u64(),
+                .Short => a.get_i16(k)?.to_u16().to_u64(),
+                .Int => a.get_i32(k)?.to_u32().to_u64(),
+                .Float => a.get_f32(k)?.to_bits().to_u64(),
+                .Double => a.get_f64(k)?.to_bits(),
+            }
+            acc = acc + bits
+            k += 1u64
+        }
+    }
+
+    // Variables, dim_ids, variable attributes, and ALL elements via typed iterators
+    let vit: VarIter = view.vars()
+    loop {
+        let .Some(var) = vit.next() else { break }
+        acc = acc + var.id.to_u64() + var.ndims.to_u64() + var.total_elems + var.begin_offset
+        let idit: DimIdIter = var.dim_ids()
+        loop {
+            let .Some(did) = idit.next() else { break }
+            acc = acc + did.to_u64()
+        }
+        let vait: AttrIter = var.attrs()
+        loop {
+            let .Some(va) = vait.next() else { break }
+            acc = acc + va.len.to_u64() + va.raw_values.len()
+        }
+        match var.nc_type {
+            .Byte => {
+                let it: VarI8Iter = var.iter_i8()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    acc = acc + x.to_u8().to_u64()
+                }
+            }
+            .Char => {
+                let it: VarCharIter = var.iter_chars()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    acc = acc + x.to_u64()
+                }
+            }
+            .Short => {
+                let it: VarI16Iter = var.iter_i16()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    acc = acc + x.to_u16().to_u64()
+                }
+            }
+            .Int => {
+                let it: VarI32Iter = var.iter_i32()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    acc = acc + x.to_u32().to_u64()
+                }
+            }
+            .Float => {
+                let it: VarF32Iter = var.iter_f32()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    acc = acc + x.to_bits().to_u64()
+                }
+            }
+            .Double => {
+                let it: VarF64Iter = var.iter_f64()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    acc = acc + x.to_bits()
+                }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_into_all_6(buf: [u8]) -> u64 fails { NetCdfError } {
+    let view: NetCdfView = NetCdfView.parse(buf)?
+    let b_i8: [i8; 16] = [0i8; 16]
+    let b_ch: [u8; 16] = [0u8; 16]
+    let b_i16: [i16; 16] = [0i16; 16]
+    let b_i32: [i32; 16] = [0i32; 16]
+    let b_f32: [f32; 16] = [0.0f32; 16]
+    let b_f64: [f64; 16] = [0.0f64; 16]
+
+    let n0: u64 = view.read_i8_into("v_i8", mut b_i8)?
+    let n1: u64 = view.read_chars("v_ch", mut b_ch)?
+    let n2: u64 = view.read_i16_into("v_i16", mut b_i16)?
+    let n3: u64 = view.read_i32_into("v_i32", mut b_i32)?
+    let n4: u64 = view.read_f32_into("v_f32", mut b_f32)?
+    let n5: u64 = view.read_f64_into("v_f64", mut b_f64)?
+
+    let acc: u64 = n0 + n1 + n2 + n3 + n4 + n5
+    let i: u64 = 0u64
+    while i < n0 { acc = acc + b_i8[i].to_u8().to_u64(); i += 1u64 }
+    i = 0u64
+    while i < n1 { acc = acc + b_ch[i].to_u64(); i += 1u64 }
+    i = 0u64
+    while i < n2 { acc = acc + b_i16[i].to_u16().to_u64(); i += 1u64 }
+    i = 0u64
+    while i < n3 { acc = acc + b_i32[i].to_u32().to_u64(); i += 1u64 }
+    i = 0u64
+    while i < n4 { acc = acc + b_f32[i].to_bits().to_u64(); i += 1u64 }
+    i = 0u64
+    while i < n5 { acc = acc + b_f64[i].to_bits(); i += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_path(buf: [u8]) -> bool {
+    let r: Result<NetCdfView, NetCdfError> = try { NetCdfView.parse(buf)? }
+    r is .Err(_)
+}
+
+test "budget_zero_alloc_cdf1_cdf2_record_and_single_unpadded" {
+    let ver_i: u32 = 0u32
+    while ver_i < 2u32 {
+        let ver: NcVersion = if ver_i == 0u32 { .Classic } else { .Offset64Bit }
+        let w: NetCdfWriter = NetCdfWriter.new(ver)
+        let d_lat: u32 = w.add_dim("lat", 2u32)?
+        let d_lon: u32 = w.add_dim("lon", 3u32)?
+        let d_time: u32 = w.add_unlimited_dim("time", 2u32)?
+
+        w.add_global_attr_i8("ga_b", [-5i8, 5i8])?
+        w.add_global_attr_char("ga_c", "CF-1.8")?
+        w.add_global_attr_i16("ga_s", [-100i16, 200i16])?
+        w.add_global_attr_i32("ga_i", [1000i32])?
+        w.add_global_attr_f32("ga_f", [1.5f32, -2.5f32])?
+        w.add_global_attr_f64("ga_d", [3.125f64])?
+
+        let v0: u32 = w.add_var("v_i8", .Byte, [d_lat, d_lon])?
+        let v1: u32 = w.add_var("v_ch", .Char, [d_time, d_lon])?
+        let v2: u32 = w.add_var("v_i16", .Short, [d_time, d_lon])?
+        let v3: u32 = w.add_var("v_i32", .Int, [d_lat, d_lon])?
+        let v4: u32 = w.add_var("v_f32", .Float, [d_time, d_lat, d_lon])?
+        let v5: u32 = w.add_var("v_f64", .Double, [d_time])?
+        w.add_var_attr_char(v4, "units", "K")?
+
+        w.set_var_i8(v0, [1i8, -2i8, 3i8, -4i8, 5i8, -6i8])?
+        w.set_var_chars(v1, "xyzXYZ")?
+        w.set_var_i16(v2, [10i16, -20i16, 30i16, -40i16, 50i16, -60i16])?
+        w.set_var_i32(v3, [1i32, 2i32, 3i32, 4i32, 5i32, 6i32])?
+        w.set_var_f32(
+            v4,
+            [270.0f32, 271.5f32, 272.25f32, 273.0f32, 274.5f32, 275.0f32, 280.0f32, 281.5f32, 282.25f32, 283.0f32, 284.5f32, 285.0f32],
+        )?
+        w.set_var_f64(v5, [0.0f64, 3600.0f64])?
+
+        let raw: Vec<u8> = w.finish()?
+        let s1: u64 = zero_alloc_full_dataset_walk(raw.view_of())?
+        let s2: u64 = zero_alloc_read_into_all_6(raw.view_of())?
+        assert s1 != 0u64 && s2 != 0u64
+        ver_i += 1u32
+    }
+
+    // Single unpadded NC_SHORT record var under @budget(max_heap_allocs: 0)
+    let ws: NetCdfWriter = NetCdfWriter.classic()
+    let ts: u32 = ws.add_unlimited_dim("t", 4u32)?
+    let xs: u32 = ws.add_dim("x", 3u32)?
+    let vs: u32 = ws.add_var("single_s", .Short, [ts, xs])?
+    ws.set_var_i16(vs, [1i16, 2i16, 3i16, 4i16, 5i16, 6i16, 7i16, 8i16, 9i16, 10i16, 11i16, 12i16])?
+    ws.set_streaming(true)
+    let raw_s: Vec<u8> = ws.finish()?
+    let ss: u64 = zero_alloc_full_dataset_walk(raw_s.view_of())?
+    assert ss != 0u64
+
+    // Error path is also strictly 0 heap allocations
+    assert zero_alloc_error_path([0x43u8, 0x44u8, 0x46u8, 9u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Round-Trip Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_f32_finite(mut t: std.Tape) -> f32 {
+    let raw: i32 = t.pick(40001u64).to_i32() - 20000i32
+    raw.to_f32() * 0.125f32
+}
+
+priv fn draw_f64_finite(mut t: std.Tape) -> f64 {
+    let raw: i32 = t.pick(200001u64).to_i32() - 100000i32
+    raw.to_f64() * 0.0625f64
+}
+
+test "property_roundtrip_cdf1_and_cdf2_fixed_and_record_vars" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let ver: NcVersion = if t.pick(2u64) == 0u64 { .Classic } else { .Offset64Bit }
+        let streaming: bool = t.pick(2u64) == 1u64
+        let d0_len: u32 = 1u32 + t.pick(5u64).to_u32()
+        let d1_len: u32 = 1u32 + t.pick(5u64).to_u32()
+        let nrecs: u32 = 1u32 + t.pick(4u64).to_u32()
+
+        let w: NetCdfWriter = NetCdfWriter.new(ver)
+        let dim0: u32 = w.add_dim("y", d0_len)?
+        let dim1: u32 = w.add_dim("x", d1_len)?
+        let dim_t: u32 = w.add_unlimited_dim("t", nrecs)?
+        w.set_streaming(streaming)
+
+        let attr_i16_val: i16 = (t.pick(65536u64)).to_u16().to_i16()
+        let attr_i32_val: i32 = (t.pick(0x1_0000_0000u64)).to_u32().to_i32()
+        w.add_global_attr_i16("g_s", [attr_i16_val])?
+        w.add_global_attr_i32("g_i", [attr_i32_val])?
+
+        let fx_v: u32 = w.add_var("fx_i16", .Short, [dim0, dim1])?
+        let rc_v1: u32 = w.add_var("rc_f32", .Float, [dim_t, dim0])?
+        let rc_v2: u32 = w.add_var("rc_f64", .Double, [dim_t])?
+
+        let fx_n: u64 = d0_len.to_u64() * d1_len.to_u64()
+        let fx_vals: Vec<i16> = Vec.with_capacity<i16>(fx_n)
+        let i: u64 = 0u64
+        while i < fx_n {
+            fx_vals.push(t.pick(65536u64).to_u16().to_i16())
+            i += 1u64
+        }
+        w.set_var_i16(fx_v, fx_vals.view_of())?
+
+        let rc1_n: u64 = nrecs.to_u64() * d0_len.to_u64()
+        let rc1_vals: Vec<f32> = Vec.with_capacity<f32>(rc1_n)
+        i = 0u64
+        while i < rc1_n {
+            rc1_vals.push(draw_f32_finite(mut t))
+            i += 1u64
+        }
+        w.set_var_f32(rc_v1, rc1_vals.view_of())?
+
+        let rc2_vals: Vec<f64> = Vec.with_capacity<f64>(nrecs.to_u64())
+        i = 0u64
+        while i < nrecs.to_u64() {
+            rc2_vals.push(draw_f64_finite(mut t))
+            i += 1u64
+        }
+        w.set_var_f64(rc_v2, rc2_vals.view_of())?
+
+        let raw: Vec<u8> = w.finish()?
+        let view: NetCdfView = NetCdfView.parse(raw.view_of())?
+        assert view.version() == ver
+        assert view.is_streaming() == streaming
+        assert view.numrecs() == nrecs.to_u64()
+
+        let .Some(ga_s) = view.find_global_attr("g_s") else { assert false; return }
+        assert ga_s.get_i16(0u64)? == attr_i16_val
+        let .Some(ga_i) = view.find_global_attr("g_i") else { assert false; return }
+        assert ga_i.get_i32(0u64)? == attr_i32_val
+
+        let .Some(vfx) = view.find_var("fx_i16") else { assert false; return }
+        let it_fx: VarI16Iter = vfx.iter_i16()?
+        i = 0u64
+        while i < fx_n {
+            let .Some(got) = it_fx.next() else { assert false; return }
+            assert got == fx_vals[i]
+            assert it_fx.get(i)? == fx_vals[i]
+            i += 1u64
+        }
+
+        let .Some(vr1) = view.find_var("rc_f32") else { assert false; return }
+        let it_r1: VarF32Iter = vr1.iter_f32()?
+        i = 0u64
+        while i < rc1_n {
+            let .Some(got) = it_r1.next() else { assert false; return }
+            assert got.to_bits() == rc1_vals[i].to_bits()
+            assert it_r1.get(i)?.to_bits() == rc1_vals[i].to_bits()
+            i += 1u64
+        }
+
+        let .Some(vr2) = view.find_var("rc_f64") else { assert false; return }
+        let it_r2: VarF64Iter = vr2.iter_f64()?
+        i = 0u64
+        while i < nrecs.to_u64() {
+            let .Some(got) = it_r2.next() else { assert false; return }
+            assert got.to_bits() == rc2_vals[i].to_bits()
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fuzz_try_netcdf(buf: [u8]) -> u64 {
+    let r: Result<u64, NetCdfError> = try { zero_alloc_full_dataset_walk(buf)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+test "fuzz_netcdf_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w1: NetCdfWriter = NetCdfWriter.classic()
+    let d_x: u32 = w1.add_dim("x", 3u32)?
+    let d_t: u32 = w1.add_unlimited_dim("t", 2u32)?
+    w1.add_global_attr_char("title", "fuzz1")?
+    let va: u32 = w1.add_var("a", .Short, [d_x])?
+    let vb: u32 = w1.add_var("b", .Float, [d_t, d_x])?
+    w1.set_var_i16(va, [1i16, 2i16, 3i16])?
+    w1.set_var_f32(vb, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+    let base1: Vec<u8> = w1.finish()?
+
+    let w2: NetCdfWriter = NetCdfWriter.offset64()
+    let d_t2: u32 = w2.add_unlimited_dim("t", 3u32)?
+    let vs: u32 = w2.add_var("s", .Byte, [d_t2])?
+    w2.set_var_i8(vs, [7i8, -8i8, 9i8])?
+    w2.set_streaming(true)
+    let base2: Vec<u8> = w2.finish()?
+
+    for _ in 0u64..48u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 220u64)
+        let _ = fuzz_try_netcdf(raw.view_of())
+
+        let m1: Vec<u8> = base1.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(m1.len())
+            m1[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let tr1: u64 = t.pick(m1.len() + 1u64)
+        let _ = fuzz_try_netcdf(m1.view_of()[0u64..tr1])
+
+        let m2: Vec<u8> = base2.clone()
+        let pos2: u64 = t.pick(m2.len())
+        m2[pos2] = t.pick(256u64).to_u8()
+        let tr2: u64 = t.pick(m2.len() + 1u64)
+        let _ = fuzz_try_netcdf(m2.view_of()[0u64..tr2])
+    }
+}

@@ -1,0 +1,846 @@
+/// Zero-allocation big-endian typed data decoders and streaming `@derive(Copy)` iterators
+/// (`VarI8Iter`, `VarCharIter`, `VarI16Iter`, `VarI32Iter`, `VarF32Iter`, `VarF64Iter`)
+/// for both fixed-size and `UNLIMITED` record NetCDF-3 variables.
+///
+/// Handles arbitrary N-D fixed slabs, interleaved multi-variable record strides (`recsize`),
+/// and the Unidata NetCDF-3 §2.2 single-record-variable unpadded byte/char/short layout
+/// with 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace netcdf_cdf
+
+// ---------------------------------------------------------------------------
+// Internal Offset Helper for Random-Access Indexing
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn var_elem_offset(
+    begin_offset: u64,
+    is_record_var: bool,
+    slab_elems: u64,
+    record_stride: u64,
+    elem_size: u64,
+    index: u64,
+) -> u64 {
+    if !is_record_var {
+        begin_offset + index * elem_size
+    } else {
+        let rec_idx: u64 = index / slab_elems
+        let in_slab: u64 = index - rec_idx * slab_elems
+        begin_offset + rec_idx * record_stride + in_slab * elem_size
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw Byte-Slice Accessors (Zero-Copy)
+// ---------------------------------------------------------------------------
+
+/// Borrow the contiguous raw big-endian data bytes of a fixed-size variable (`!is_record_var`).
+pub fn VarView.raw_fixed_bytes(v: VarView) -> [u8] from { v } fails { NetCdfError } {
+    if v.is_record_var {
+        fail .NotFixedVariable
+    }
+    let len: u64 = v.slab_elems * v.nc_type.byte_size()
+    v.buf[v.begin_offset..v.begin_offset + len]
+}
+
+/// Borrow the contiguous raw big-endian bytes of a single record `record_idx` (`0..num_records`).
+/// Works for both record variables (`0..numrecs`) and fixed variables (`record_idx == 0`).
+pub fn VarView.raw_record_bytes(v: VarView, record_idx: u64) -> [u8] from { v } fails { NetCdfError } {
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    let len: u64 = v.slab_elems * v.nc_type.byte_size()
+    let start: u64 = v.begin_offset + record_idx * v.record_stride
+    v.buf[start..start + len]
+}
+
+/// Borrow a fixed-size `NC_CHAR` variable directly as `[u8]` with zero copy and zero allocations.
+pub fn VarView.chars_slice(v: VarView) -> [u8] from { v } fails { NetCdfError } {
+    if v.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: v.nc_type }
+    }
+    v.raw_fixed_bytes()?
+}
+
+// ---------------------------------------------------------------------------
+// Direct Zero-Alloc `read_*_into` / `read_chars` (Fixed & Record Variables)
+// ---------------------------------------------------------------------------
+
+/// Decode all `NC_BYTE` (`i8`) elements of a fixed or record variable into `dst`.
+/// Returns the total number of elements written (`v.total_elems`).
+pub fn VarView.read_i8_into(v: VarView, mut dst: [i8]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: v.nc_type }
+    }
+    let total: u64 = v.total_elems
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, provided: dst.len() }
+    }
+    let out_i: u64 = 0u64
+    let r: u64 = 0u64
+    while r < v.num_records {
+        let off: u64 = v.begin_offset + r * v.record_stride
+        let k: u64 = 0u64
+        while k < v.slab_elems {
+            dst[out_i] = load_i8(v.buf, off + k)
+            out_i += 1u64
+            k += 1u64
+        }
+        r += 1u64
+    }
+    total
+}
+
+/// Decode all `NC_CHAR` (`u8`) bytes of a fixed or record variable into `dst`.
+/// Returns the total number of bytes written (`v.total_elems`).
+pub fn VarView.read_chars(v: VarView, mut dst: [u8]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: v.nc_type }
+    }
+    let total: u64 = v.total_elems
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, provided: dst.len() }
+    }
+    let out_i: u64 = 0u64
+    let r: u64 = 0u64
+    while r < v.num_records {
+        let off: u64 = v.begin_offset + r * v.record_stride
+        let k: u64 = 0u64
+        while k < v.slab_elems {
+            dst[out_i] = v.buf[off + k]
+            out_i += 1u64
+            k += 1u64
+        }
+        r += 1u64
+    }
+    total
+}
+
+/// Decode all `NC_SHORT` (`i16` big-endian) elements of a fixed or record variable into `dst`.
+/// Returns the total number of elements written (`v.total_elems`).
+pub fn VarView.read_i16_into(v: VarView, mut dst: [i16]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: v.nc_type }
+    }
+    let total: u64 = v.total_elems
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, provided: dst.len() }
+    }
+    let out_i: u64 = 0u64
+    let r: u64 = 0u64
+    while r < v.num_records {
+        let off: u64 = v.begin_offset + r * v.record_stride
+        let k: u64 = 0u64
+        while k < v.slab_elems {
+            dst[out_i] = load_i16_be(v.buf, off + k * 2u64)
+            out_i += 1u64
+            k += 1u64
+        }
+        r += 1u64
+    }
+    total
+}
+
+/// Decode all `NC_INT` (`i32` big-endian) elements of a fixed or record variable into `dst`.
+/// Returns the total number of elements written (`v.total_elems`).
+pub fn VarView.read_i32_into(v: VarView, mut dst: [i32]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: v.nc_type }
+    }
+    let total: u64 = v.total_elems
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, provided: dst.len() }
+    }
+    let out_i: u64 = 0u64
+    let r: u64 = 0u64
+    while r < v.num_records {
+        let off: u64 = v.begin_offset + r * v.record_stride
+        let k: u64 = 0u64
+        while k < v.slab_elems {
+            dst[out_i] = load_i32_be(v.buf, off + k * 4u64)
+            out_i += 1u64
+            k += 1u64
+        }
+        r += 1u64
+    }
+    total
+}
+
+/// Decode all `NC_FLOAT` (`f32` big-endian) elements of a fixed or record variable into `dst`.
+/// Returns the total number of elements written (`v.total_elems`).
+pub fn VarView.read_f32_into(v: VarView, mut dst: [f32]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: v.nc_type }
+    }
+    let total: u64 = v.total_elems
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, provided: dst.len() }
+    }
+    let out_i: u64 = 0u64
+    let r: u64 = 0u64
+    while r < v.num_records {
+        let off: u64 = v.begin_offset + r * v.record_stride
+        let k: u64 = 0u64
+        while k < v.slab_elems {
+            dst[out_i] = load_f32_be(v.buf, off + k * 4u64)
+            out_i += 1u64
+            k += 1u64
+        }
+        r += 1u64
+    }
+    total
+}
+
+/// Decode all `NC_DOUBLE` (`f64` big-endian) elements of a fixed or record variable into `dst`.
+/// Returns the total number of elements written (`v.total_elems`).
+pub fn VarView.read_f64_into(v: VarView, mut dst: [f64]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: v.nc_type }
+    }
+    let total: u64 = v.total_elems
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, provided: dst.len() }
+    }
+    let out_i: u64 = 0u64
+    let r: u64 = 0u64
+    while r < v.num_records {
+        let off: u64 = v.begin_offset + r * v.record_stride
+        let k: u64 = 0u64
+        while k < v.slab_elems {
+            dst[out_i] = load_f64_be(v.buf, off + k * 8u64)
+            out_i += 1u64
+            k += 1u64
+        }
+        r += 1u64
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Per-Record Zero-Alloc Readers
+// ---------------------------------------------------------------------------
+
+/// Decode record `record_idx` of an `NC_BYTE` variable into `dst`.
+pub fn VarView.read_record_i8_into(v: VarView, record_idx: u64, mut dst: [i8]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: v.nc_type }
+    }
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    if dst.len() < v.slab_elems {
+        fail .BufferTooSmall { needed: v.slab_elems, provided: dst.len() }
+    }
+    let off: u64 = v.begin_offset + record_idx * v.record_stride
+    let k: u64 = 0u64
+    while k < v.slab_elems {
+        dst[k] = load_i8(v.buf, off + k)
+        k += 1u64
+    }
+    v.slab_elems
+}
+
+/// Decode record `record_idx` of an `NC_CHAR` variable into `dst`.
+pub fn VarView.read_record_chars(v: VarView, record_idx: u64, mut dst: [u8]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: v.nc_type }
+    }
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    if dst.len() < v.slab_elems {
+        fail .BufferTooSmall { needed: v.slab_elems, provided: dst.len() }
+    }
+    let off: u64 = v.begin_offset + record_idx * v.record_stride
+    let k: u64 = 0u64
+    while k < v.slab_elems {
+        dst[k] = v.buf[off + k]
+        k += 1u64
+    }
+    v.slab_elems
+}
+
+/// Decode record `record_idx` of an `NC_SHORT` variable into `dst`.
+pub fn VarView.read_record_i16_into(v: VarView, record_idx: u64, mut dst: [i16]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: v.nc_type }
+    }
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    if dst.len() < v.slab_elems {
+        fail .BufferTooSmall { needed: v.slab_elems, provided: dst.len() }
+    }
+    let off: u64 = v.begin_offset + record_idx * v.record_stride
+    let k: u64 = 0u64
+    while k < v.slab_elems {
+        dst[k] = load_i16_be(v.buf, off + k * 2u64)
+        k += 1u64
+    }
+    v.slab_elems
+}
+
+/// Decode record `record_idx` of an `NC_INT` variable into `dst`.
+pub fn VarView.read_record_i32_into(v: VarView, record_idx: u64, mut dst: [i32]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: v.nc_type }
+    }
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    if dst.len() < v.slab_elems {
+        fail .BufferTooSmall { needed: v.slab_elems, provided: dst.len() }
+    }
+    let off: u64 = v.begin_offset + record_idx * v.record_stride
+    let k: u64 = 0u64
+    while k < v.slab_elems {
+        dst[k] = load_i32_be(v.buf, off + k * 4u64)
+        k += 1u64
+    }
+    v.slab_elems
+}
+
+/// Decode record `record_idx` of an `NC_FLOAT` variable into `dst`.
+pub fn VarView.read_record_f32_into(v: VarView, record_idx: u64, mut dst: [f32]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: v.nc_type }
+    }
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    if dst.len() < v.slab_elems {
+        fail .BufferTooSmall { needed: v.slab_elems, provided: dst.len() }
+    }
+    let off: u64 = v.begin_offset + record_idx * v.record_stride
+    let k: u64 = 0u64
+    while k < v.slab_elems {
+        dst[k] = load_f32_be(v.buf, off + k * 4u64)
+        k += 1u64
+    }
+    v.slab_elems
+}
+
+/// Decode record `record_idx` of an `NC_DOUBLE` variable into `dst`.
+pub fn VarView.read_record_f64_into(v: VarView, record_idx: u64, mut dst: [f64]) -> u64 fails { NetCdfError } {
+    if v.nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: v.nc_type }
+    }
+    if record_idx >= v.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx, num_records: v.num_records }
+    }
+    if dst.len() < v.slab_elems {
+        fail .BufferTooSmall { needed: v.slab_elems, provided: dst.len() }
+    }
+    let off: u64 = v.begin_offset + record_idx * v.record_stride
+    let k: u64 = 0u64
+    while k < v.slab_elems {
+        dst[k] = load_f64_be(v.buf, off + k * 8u64)
+        k += 1u64
+    }
+    v.slab_elems
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Streaming Iterators (Fixed & Record Variables)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over `NC_BYTE` (`i8`) variable elements.
+@derive(Copy)
+pub struct VarI8Iter {
+    priv buf: [u8]
+    priv cur_off: u64
+    priv slab_rem: u64
+    priv slab_elems: u64
+    priv rec_rem: u64
+    priv rec_step: u64
+    priv remaining: u64
+    priv total: u64
+    priv begin_offset: u64
+    priv record_stride: u64
+    priv is_record_var: bool
+}
+
+/// Construct a zero-alloc `VarI8Iter` from a validated `VarView`.
+pub fn VarView.iter_i8(v: VarView) -> VarI8Iter from { v } fails { NetCdfError } {
+    if v.nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: v.nc_type }
+    }
+    let slab_bytes: u64 = v.slab_elems
+    let rec_rem: u64 = if v.is_record_var && v.num_records > 1u64 { v.num_records - 1u64 } else { 0u64 }
+    let rec_step: u64 = if v.is_record_var && v.record_stride >= slab_bytes {
+        v.record_stride - slab_bytes
+    } else {
+        0u64
+    }
+    VarI8Iter {
+        buf: v.buf,
+        cur_off: v.begin_offset,
+        slab_rem: if v.total_elems == 0u64 { 0u64 } else { v.slab_elems },
+        slab_elems: v.slab_elems,
+        rec_rem,
+        rec_step,
+        remaining: v.total_elems,
+        total: v.total_elems,
+        begin_offset: v.begin_offset,
+        record_stride: v.record_stride,
+        is_record_var: v.is_record_var,
+    }
+}
+
+@inline(always)
+pub fn VarI8Iter.len(it: VarI8Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn VarI8Iter.is_empty(it: VarI8Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn VarI8Iter.next(mut it: VarI8Iter) -> Option<i8> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let val: i8 = load_i8(it.buf, it.cur_off)
+    it.cur_off += 1u64
+    it.remaining -= 1u64
+    it.slab_rem -= 1u64
+    if it.slab_rem == 0u64 && it.rec_rem > 0u64 {
+        it.cur_off += it.rec_step
+        it.slab_rem = it.slab_elems
+        it.rec_rem -= 1u64
+    }
+    .Some(val)
+}
+
+@inline(always)
+pub fn VarI8Iter.get(it: VarI8Iter, index: u64) -> i8 fails { NetCdfError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let off: u64 = var_elem_offset(
+        it.begin_offset, it.is_record_var, it.slab_elems, it.record_stride, 1u64, index,
+    )
+    load_i8(it.buf, off)
+}
+
+/// Zero-allocation streaming iterator over `NC_CHAR` (`u8`) variable elements.
+@derive(Copy)
+pub struct VarCharIter {
+    priv buf: [u8]
+    priv cur_off: u64
+    priv slab_rem: u64
+    priv slab_elems: u64
+    priv rec_rem: u64
+    priv rec_step: u64
+    priv remaining: u64
+    priv total: u64
+    priv begin_offset: u64
+    priv record_stride: u64
+    priv is_record_var: bool
+}
+
+/// Construct a zero-alloc `VarCharIter` from a validated `VarView`.
+pub fn VarView.iter_chars(v: VarView) -> VarCharIter from { v } fails { NetCdfError } {
+    if v.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: v.nc_type }
+    }
+    let slab_bytes: u64 = v.slab_elems
+    let rec_rem: u64 = if v.is_record_var && v.num_records > 1u64 { v.num_records - 1u64 } else { 0u64 }
+    let rec_step: u64 = if v.is_record_var && v.record_stride >= slab_bytes {
+        v.record_stride - slab_bytes
+    } else {
+        0u64
+    }
+    VarCharIter {
+        buf: v.buf,
+        cur_off: v.begin_offset,
+        slab_rem: if v.total_elems == 0u64 { 0u64 } else { v.slab_elems },
+        slab_elems: v.slab_elems,
+        rec_rem,
+        rec_step,
+        remaining: v.total_elems,
+        total: v.total_elems,
+        begin_offset: v.begin_offset,
+        record_stride: v.record_stride,
+        is_record_var: v.is_record_var,
+    }
+}
+
+@inline(always)
+pub fn VarCharIter.len(it: VarCharIter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn VarCharIter.is_empty(it: VarCharIter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn VarCharIter.next(mut it: VarCharIter) -> Option<u8> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let val: u8 = it.buf[it.cur_off]
+    it.cur_off += 1u64
+    it.remaining -= 1u64
+    it.slab_rem -= 1u64
+    if it.slab_rem == 0u64 && it.rec_rem > 0u64 {
+        it.cur_off += it.rec_step
+        it.slab_rem = it.slab_elems
+        it.rec_rem -= 1u64
+    }
+    .Some(val)
+}
+
+@inline(always)
+pub fn VarCharIter.get(it: VarCharIter, index: u64) -> u8 fails { NetCdfError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let off: u64 = var_elem_offset(
+        it.begin_offset, it.is_record_var, it.slab_elems, it.record_stride, 1u64, index,
+    )
+    it.buf[off]
+}
+
+/// Zero-allocation streaming iterator over `NC_SHORT` (`i16` big-endian) variable elements.
+@derive(Copy)
+pub struct VarI16Iter {
+    priv buf: [u8]
+    priv cur_off: u64
+    priv slab_rem: u64
+    priv slab_elems: u64
+    priv rec_rem: u64
+    priv rec_step: u64
+    priv remaining: u64
+    priv total: u64
+    priv begin_offset: u64
+    priv record_stride: u64
+    priv is_record_var: bool
+}
+
+/// Construct a zero-alloc `VarI16Iter` from a validated `VarView`.
+pub fn VarView.iter_i16(v: VarView) -> VarI16Iter from { v } fails { NetCdfError } {
+    if v.nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: v.nc_type }
+    }
+    let slab_bytes: u64 = v.slab_elems * 2u64
+    let rec_rem: u64 = if v.is_record_var && v.num_records > 1u64 { v.num_records - 1u64 } else { 0u64 }
+    let rec_step: u64 = if v.is_record_var && v.record_stride >= slab_bytes {
+        v.record_stride - slab_bytes
+    } else {
+        0u64
+    }
+    VarI16Iter {
+        buf: v.buf,
+        cur_off: v.begin_offset,
+        slab_rem: if v.total_elems == 0u64 { 0u64 } else { v.slab_elems },
+        slab_elems: v.slab_elems,
+        rec_rem,
+        rec_step,
+        remaining: v.total_elems,
+        total: v.total_elems,
+        begin_offset: v.begin_offset,
+        record_stride: v.record_stride,
+        is_record_var: v.is_record_var,
+    }
+}
+
+@inline(always)
+pub fn VarI16Iter.len(it: VarI16Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn VarI16Iter.is_empty(it: VarI16Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn VarI16Iter.next(mut it: VarI16Iter) -> Option<i16> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let val: i16 = load_i16_be(it.buf, it.cur_off)
+    it.cur_off += 2u64
+    it.remaining -= 1u64
+    it.slab_rem -= 1u64
+    if it.slab_rem == 0u64 && it.rec_rem > 0u64 {
+        it.cur_off += it.rec_step
+        it.slab_rem = it.slab_elems
+        it.rec_rem -= 1u64
+    }
+    .Some(val)
+}
+
+@inline(always)
+pub fn VarI16Iter.get(it: VarI16Iter, index: u64) -> i16 fails { NetCdfError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let off: u64 = var_elem_offset(
+        it.begin_offset, it.is_record_var, it.slab_elems, it.record_stride, 2u64, index,
+    )
+    load_i16_be(it.buf, off)
+}
+
+/// Zero-allocation streaming iterator over `NC_INT` (`i32` big-endian) variable elements.
+@derive(Copy)
+pub struct VarI32Iter {
+    priv buf: [u8]
+    priv cur_off: u64
+    priv slab_rem: u64
+    priv slab_elems: u64
+    priv rec_rem: u64
+    priv rec_step: u64
+    priv remaining: u64
+    priv total: u64
+    priv begin_offset: u64
+    priv record_stride: u64
+    priv is_record_var: bool
+}
+
+/// Construct a zero-alloc `VarI32Iter` from a validated `VarView`.
+pub fn VarView.iter_i32(v: VarView) -> VarI32Iter from { v } fails { NetCdfError } {
+    if v.nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: v.nc_type }
+    }
+    let slab_bytes: u64 = v.slab_elems * 4u64
+    let rec_rem: u64 = if v.is_record_var && v.num_records > 1u64 { v.num_records - 1u64 } else { 0u64 }
+    let rec_step: u64 = if v.is_record_var && v.record_stride >= slab_bytes {
+        v.record_stride - slab_bytes
+    } else {
+        0u64
+    }
+    VarI32Iter {
+        buf: v.buf,
+        cur_off: v.begin_offset,
+        slab_rem: if v.total_elems == 0u64 { 0u64 } else { v.slab_elems },
+        slab_elems: v.slab_elems,
+        rec_rem,
+        rec_step,
+        remaining: v.total_elems,
+        total: v.total_elems,
+        begin_offset: v.begin_offset,
+        record_stride: v.record_stride,
+        is_record_var: v.is_record_var,
+    }
+}
+
+@inline(always)
+pub fn VarI32Iter.len(it: VarI32Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn VarI32Iter.is_empty(it: VarI32Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn VarI32Iter.next(mut it: VarI32Iter) -> Option<i32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let val: i32 = load_i32_be(it.buf, it.cur_off)
+    it.cur_off += 4u64
+    it.remaining -= 1u64
+    it.slab_rem -= 1u64
+    if it.slab_rem == 0u64 && it.rec_rem > 0u64 {
+        it.cur_off += it.rec_step
+        it.slab_rem = it.slab_elems
+        it.rec_rem -= 1u64
+    }
+    .Some(val)
+}
+
+@inline(always)
+pub fn VarI32Iter.get(it: VarI32Iter, index: u64) -> i32 fails { NetCdfError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let off: u64 = var_elem_offset(
+        it.begin_offset, it.is_record_var, it.slab_elems, it.record_stride, 4u64, index,
+    )
+    load_i32_be(it.buf, off)
+}
+
+/// Zero-allocation streaming iterator over `NC_FLOAT` (`f32` big-endian) variable elements.
+@derive(Copy)
+pub struct VarF32Iter {
+    priv buf: [u8]
+    priv cur_off: u64
+    priv slab_rem: u64
+    priv slab_elems: u64
+    priv rec_rem: u64
+    priv rec_step: u64
+    priv remaining: u64
+    priv total: u64
+    priv begin_offset: u64
+    priv record_stride: u64
+    priv is_record_var: bool
+}
+
+/// Construct a zero-alloc `VarF32Iter` from a validated `VarView`.
+pub fn VarView.iter_f32(v: VarView) -> VarF32Iter from { v } fails { NetCdfError } {
+    if v.nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: v.nc_type }
+    }
+    let slab_bytes: u64 = v.slab_elems * 4u64
+    let rec_rem: u64 = if v.is_record_var && v.num_records > 1u64 { v.num_records - 1u64 } else { 0u64 }
+    let rec_step: u64 = if v.is_record_var && v.record_stride >= slab_bytes {
+        v.record_stride - slab_bytes
+    } else {
+        0u64
+    }
+    VarF32Iter {
+        buf: v.buf,
+        cur_off: v.begin_offset,
+        slab_rem: if v.total_elems == 0u64 { 0u64 } else { v.slab_elems },
+        slab_elems: v.slab_elems,
+        rec_rem,
+        rec_step,
+        remaining: v.total_elems,
+        total: v.total_elems,
+        begin_offset: v.begin_offset,
+        record_stride: v.record_stride,
+        is_record_var: v.is_record_var,
+    }
+}
+
+@inline(always)
+pub fn VarF32Iter.len(it: VarF32Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn VarF32Iter.is_empty(it: VarF32Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn VarF32Iter.next(mut it: VarF32Iter) -> Option<f32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let val: f32 = load_f32_be(it.buf, it.cur_off)
+    it.cur_off += 4u64
+    it.remaining -= 1u64
+    it.slab_rem -= 1u64
+    if it.slab_rem == 0u64 && it.rec_rem > 0u64 {
+        it.cur_off += it.rec_step
+        it.slab_rem = it.slab_elems
+        it.rec_rem -= 1u64
+    }
+    .Some(val)
+}
+
+@inline(always)
+pub fn VarF32Iter.get(it: VarF32Iter, index: u64) -> f32 fails { NetCdfError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let off: u64 = var_elem_offset(
+        it.begin_offset, it.is_record_var, it.slab_elems, it.record_stride, 4u64, index,
+    )
+    load_f32_be(it.buf, off)
+}
+
+/// Zero-allocation streaming iterator over `NC_DOUBLE` (`f64` big-endian) variable elements.
+@derive(Copy)
+pub struct VarF64Iter {
+    priv buf: [u8]
+    priv cur_off: u64
+    priv slab_rem: u64
+    priv slab_elems: u64
+    priv rec_rem: u64
+    priv rec_step: u64
+    priv remaining: u64
+    priv total: u64
+    priv begin_offset: u64
+    priv record_stride: u64
+    priv is_record_var: bool
+}
+
+/// Construct a zero-alloc `VarF64Iter` from a validated `VarView`.
+pub fn VarView.iter_f64(v: VarView) -> VarF64Iter from { v } fails { NetCdfError } {
+    if v.nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: v.nc_type }
+    }
+    let slab_bytes: u64 = v.slab_elems * 8u64
+    let rec_rem: u64 = if v.is_record_var && v.num_records > 1u64 { v.num_records - 1u64 } else { 0u64 }
+    let rec_step: u64 = if v.is_record_var && v.record_stride >= slab_bytes {
+        v.record_stride - slab_bytes
+    } else {
+        0u64
+    }
+    VarF64Iter {
+        buf: v.buf,
+        cur_off: v.begin_offset,
+        slab_rem: if v.total_elems == 0u64 { 0u64 } else { v.slab_elems },
+        slab_elems: v.slab_elems,
+        rec_rem,
+        rec_step,
+        remaining: v.total_elems,
+        total: v.total_elems,
+        begin_offset: v.begin_offset,
+        record_stride: v.record_stride,
+        is_record_var: v.is_record_var,
+    }
+}
+
+@inline(always)
+pub fn VarF64Iter.len(it: VarF64Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn VarF64Iter.is_empty(it: VarF64Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn VarF64Iter.next(mut it: VarF64Iter) -> Option<f64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let val: f64 = load_f64_be(it.buf, it.cur_off)
+    it.cur_off += 8u64
+    it.remaining -= 1u64
+    it.slab_rem -= 1u64
+    if it.slab_rem == 0u64 && it.rec_rem > 0u64 {
+        it.cur_off += it.rec_step
+        it.slab_rem = it.slab_elems
+        it.rec_rem -= 1u64
+    }
+    .Some(val)
+}
+
+@inline(always)
+pub fn VarF64Iter.get(it: VarF64Iter, index: u64) -> f64 fails { NetCdfError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let off: u64 = var_elem_offset(
+        it.begin_offset, it.is_record_var, it.slab_elems, it.record_stride, 8u64, index,
+    )
+    load_f64_be(it.buf, off)
+}
+
+// ---------------------------------------------------------------------------
+// Convenience Name-Based Readers on NetCdfView (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Find variable `name` and decode its `NC_BYTE` elements into `dst`.
+pub fn NetCdfView.read_i8_into(v: NetCdfView, name: [u8], mut dst: [i8]) -> u64 fails { NetCdfError } {
+    let .Some(var) = v.find_var(name) else { fail .VariableNotFound }
+    var.read_i8_into(mut dst)?
+}
+
+/// Find variable `name` and decode its `NC_CHAR` bytes into `dst`.
+pub fn NetCdfView.read_chars(v: NetCdfView, name: [u8], mut dst: [u8]) -> u64 fails { NetCdfError } {
+    let .Some(var) = v.find_var(name) else { fail .VariableNotFound }
+    var.read_chars(mut dst)?
+}
+
+/// Find variable `name` and decode its `NC_SHORT` elements into `dst`.
+pub fn NetCdfView.read_i16_into(v: NetCdfView, name: [u8], mut dst: [i16]) -> u64 fails { NetCdfError } {
+    let .Some(var) = v.find_var(name) else { fail .VariableNotFound }
+    var.read_i16_into(mut dst)?
+}
+
+/// Find variable `name` and decode its `NC_INT` elements into `dst`.
+pub fn NetCdfView.read_i32_into(v: NetCdfView, name: [u8], mut dst: [i32]) -> u64 fails { NetCdfError } {
+    let .Some(var) = v.find_var(name) else { fail .VariableNotFound }
+    var.read_i32_into(mut dst)?
+}
+
+/// Find variable `name` and decode its `NC_FLOAT` elements into `dst`.
+pub fn NetCdfView.read_f32_into(v: NetCdfView, name: [u8], mut dst: [f32]) -> u64 fails { NetCdfError } {
+    let .Some(var) = v.find_var(name) else { fail .VariableNotFound }
+    var.read_f32_into(mut dst)?
+}
+
+/// Find variable `name` and decode its `NC_DOUBLE` elements into `dst`.
+pub fn NetCdfView.read_f64_into(v: NetCdfView, name: [u8], mut dst: [f64]) -> u64 fails { NetCdfError } {
+    let .Some(var) = v.find_var(name) else { fail .VariableNotFound }
+    var.read_f64_into(mut dst)?
+}

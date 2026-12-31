@@ -1,0 +1,470 @@
+/// Unit tests for Unidata NetCDF-3 Classic (CDF-1) & 64-bit Offset (CDF-2) binary header
+/// parsing, `DimIter`, `AttrIter`, `VarIter`, `DimIdIter`, `STREAMING` record inference,
+/// name validation, and corruption / overflow / truncation hardening (0 traps).
+namespace netcdf_cdf
+
+priv fn push_raw_name(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_bytes(s)
+    let p: u64 = pad4_len(s.len())
+    let i: u64 = 0u64
+    while i < p {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+test "empty_cdf1_and_cdf2_datasets_and_header_min_size" {
+    let w1: NetCdfWriter = NetCdfWriter.classic()
+    let b1: Vec<u8> = w1.finish()?
+    assert b1.len() == 32u64
+    let v1: NetCdfView = NetCdfView.parse(b1.view_of())?
+    assert v1.version() == .Classic
+    assert v1.numrecs() == 0u64
+    assert !v1.is_streaming()
+    assert v1.dim_count() == 0u32
+    assert !v1.has_unlimited_dim()
+    assert v1.global_attr_count() == 0u32
+    assert v1.var_count() == 0u32
+    assert v1.record_var_count() == 0u32
+    assert v1.record_size() == 0u64
+    assert v1.header_end() == 32u64
+    assert v1.dims().is_empty()
+    assert v1.global_attrs().is_empty()
+    assert v1.vars().is_empty()
+
+    let w2: NetCdfWriter = NetCdfWriter.offset64()
+    w2.set_header_min_size(128u64)
+    let b2: Vec<u8> = w2.finish()?
+    assert b2.len() == 128u64
+    let v2: NetCdfView = NetCdfView.parse(b2.view_of())?
+    assert v2.version() == .Offset64Bit
+    assert v2.header_end() == 32u64
+    assert v2.dim_count() == 0u32
+    assert v2.var_count() == 0u32
+}
+
+test "dimensions_over_32_cache_boundary_and_lookups" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    let unlim: u32 = w.add_unlimited_dim("time", 3u32)?
+    assert unlim == 0u32
+
+    // Add 36 fixed dimensions (exceeds the 32-entry stack cache to exercise scan fallback)
+    let names: Vec<std.bytes.Bytes> = Vec.new<std.bytes.Bytes>()
+    let i: u32 = 0u32
+    while i < 36u32 {
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        nb.push_str("d_")
+        nb.push_byte((48u32 + (i / 10u32)).to_u8())
+        nb.push_byte((48u32 + (i % 10u32)).to_u8())
+        let did: u32 = w.add_dim(nb.view_of(), 2u32 + (i % 3u32))?
+        assert did == i + 1u32
+        names.push(move nb)
+        i += 1u32
+    }
+
+    // Variable using dim 35 (id = 36, beyond DIM_CACHE_CAP = 32)
+    let vid: u32 = w.add_var("late_dim_var", .Int, [0u32, 36u32])?
+    assert vid == 0u32
+    let raw: Vec<u8> = w.finish()?
+
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+    assert v.dim_count() == 37u32
+    assert v.has_unlimited_dim()
+    assert v.unlimited_dim_id() == .Some(0u32)
+    assert v.numrecs() == 3u64
+
+    let .Some(ud) = v.unlimited_dim() else { assert false; return }
+    assert ud.is_unlimited && ud.raw_len == 0u32 && ud.len == 3u64 && slice_eq(ud.name, "time")
+
+    let .Some(d36) = v.dim_at(36u32) else { assert false; return }
+    assert !d36.is_unlimited && d36.len == 4u64 && slice_eq(d36.name, "d_35")
+    assert v.dim_at(37u32) is .None
+
+    let .Some(found_d) = v.find_dim("d_35") else { assert false; return }
+    assert found_d.id == 36u32 && found_d.len == 4u64
+    assert v.find_dim("no_such_dim") is .None
+
+    let .Some(vv) = v.find_var("late_dim_var") else { assert false; return }
+    assert vv.is_record_var
+    assert vv.slab_elems == 4u64
+    assert vv.total_elems == 12u64
+    assert vv.ndims == 2u32
+    let dit: DimIdIter = vv.dim_ids()
+    assert dit.len() == 2u32
+    assert dit.get(0u32) == .Some(0u32)
+    assert dit.get(1u32) == .Some(36u32)
+    assert dit.get(2u32) is .None
+    assert dit.next() == .Some(0u32)
+    assert dit.next() == .Some(36u32)
+    assert dit.next() is .None
+}
+
+test "all_6_attribute_types_padding_empty_and_utf8_names" {
+    let w: NetCdfWriter = NetCdfWriter.offset64()
+    w.add_global_attr_i8("a_byte", [-128i8, -1i8, 0i8, 127i8, 42i8])?
+    w.add_global_attr_char("title", "Oceanic Grid")?
+    w.add_global_attr_char("odd1", "X")?
+    w.add_global_attr_char("empty_str", "")?
+    w.add_global_attr_i16("a_short", [-32768i16, 0i16, 32767i16])?
+    w.add_global_attr_i32("a_int", [-2147483648i32, 123456789i32])?
+    w.add_global_attr_f32("a_float", [-1.5f32, 0.0f32, 273.15f32])?
+    w.add_global_attr_f64("a_double", [-0.0f64, 3.141592653589793f64])?
+    w.add_global_attr_char([99u8, 97u8, 102u8, 0xC3u8, 0xA9u8], "ok")?
+
+    let raw: Vec<u8> = w.finish()?
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+    assert v.global_attr_count() == 9u32
+
+    // Verify all 6 NcType values & padding boundaries
+    let .Some(ab) = v.find_global_attr("a_byte") else { assert false; return }
+    assert ab.nc_type == .Byte && ab.len == 5u32
+    assert ab.get_i8(0u64)? == -128i8 && ab.get_i8(4u64)? == 42i8
+    let b_dst: [i8; 5] = [0i8; 5]
+    assert ab.read_i8_into(mut b_dst)? == 5u64
+    assert b_dst[1u64] == -1i8 && b_dst[3u64] == 127i8
+
+    let .Some(ac) = v.find_global_attr("title") else { assert false; return }
+    assert ac.nc_type == .Char && ac.len == 12u32
+    assert slice_eq(ac.as_chars()?, "Oceanic Grid")
+    assert ac.get_u8(0u64)? == 79u8 // 'O'
+
+    let .Some(ao) = v.find_global_attr("odd1") else { assert false; return }
+    assert ao.len == 1u32 && slice_eq(ao.as_chars()?, "X")
+
+    let .Some(ae) = v.find_global_attr("empty_str") else { assert false; return }
+    assert ae.len == 0u32 && ae.as_chars()?.len() == 0u64
+
+    let .Some(as16) = v.find_global_attr("a_short") else { assert false; return }
+    assert as16.nc_type == .Short && as16.len == 3u32
+    assert as16.get_i16(0u64)? == -32768i16 && as16.get_i16(2u64)? == 32767i16
+
+    let .Some(ai32) = v.find_global_attr("a_int") else { assert false; return }
+    assert ai32.nc_type == .Int && ai32.len == 2u32
+    assert ai32.get_i32(0u64)? == -2147483648i32 && ai32.get_i32(1u64)? == 123456789i32
+
+    let .Some(af32) = v.find_global_attr("a_float") else { assert false; return }
+    assert af32.nc_type == .Float && af32.len == 3u32
+    assert af32.get_f32(0u64)?.to_bits() == (-1.5f32).to_bits()
+    assert af32.get_f32(2u64)?.to_bits() == 273.15f32.to_bits()
+
+    let .Some(af64) = v.find_global_attr("a_double") else { assert false; return }
+    assert af64.nc_type == .Double && af64.len == 2u32
+    assert af64.get_f64(0u64)?.to_bits() == (-0.0f64).to_bits()
+    assert af64.get_f64(1u64)?.to_bits() == 3.141592653589793f64.to_bits()
+
+    let .Some(autf) = v.find_global_attr([99u8, 97u8, 102u8, 0xC3u8, 0xA9u8]) else { assert false; return }
+    assert slice_eq(autf.as_chars()?, "ok")
+
+    // Type mismatch and index OOB on AttrView
+    let r_mm: Result<i32, NetCdfError> = try { ab.get_i32(0u64)? }
+    assert r_mm == .Err(.TypeMismatch { expected: .Int, actual: .Byte })
+    let r_oob: Result<i8, NetCdfError> = try { ab.get_i8(5u64)? }
+    assert r_oob == .Err(.IndexOutOfBounds { index: 5u64, limit: 5u64 })
+}
+
+test "streaming_numrecs_inference_multi_var_and_errors" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    let t_dim: u32 = w.add_unlimited_dim("time", 4u32)?
+    let x_dim: u32 = w.add_dim("x", 3u32)?
+    let v_t: u32 = w.add_var("time", .Double, [t_dim])?
+    let v_y: u32 = w.add_var("y", .Short, [t_dim, x_dim])?
+    w.set_var_f64(v_t, [10.0f64, 20.0f64, 30.0f64, 40.0f64])?
+    w.set_var_i16(v_y, [1i16, 2i16, 3i16, 4i16, 5i16, 6i16, 7i16, 8i16, 9i16, 10i16, 11i16, 12i16])?
+    w.set_streaming(true)
+
+    let raw: Vec<u8> = w.finish()?
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+    assert v.is_streaming()
+    assert v.raw_numrecs() == NC_STREAMING
+    assert v.numrecs() == 4u64
+    // time: 8B + y: align4(3 * 2 = 6) = 8B => recsize = 16B
+    assert v.record_size() == 16u64
+    assert v.padded_record_size() == 16u64
+
+    let t_out: [f64; 4] = [0.0f64; 4]
+    assert v.read_f64_into("time", mut t_out)? == 4u64
+    assert t_out[3u64].to_bits() == 40.0f64.to_bits()
+
+    // Appending 3 stray bytes makes record region indivisible by record_size (16)
+    let bad: Vec<u8> = raw.clone()
+    bad.push(0u8)
+    bad.push(0u8)
+    bad.push(0u8)
+    let r_bad: Result<NetCdfView, NetCdfError> = try { NetCdfView.parse(bad.view_of())? }
+    assert r_bad is .Err(.InvalidStreamingSize { .. })
+}
+
+test "name_validation_and_nc_type_helpers" {
+    assert is_valid_name("title")
+    assert is_valid_name("_FillValue")
+    assert is_valid_name("standard_name")
+    assert is_valid_name("A")
+    assert is_valid_name("a-b.c@d+e 1")
+    assert is_valid_name([99u8, 97u8, 102u8, 0xC3u8, 0xA9u8])
+    assert !is_valid_name("")
+    assert !is_valid_name("!invalid")
+    assert !is_valid_name("bad/slash")
+    assert !is_valid_name([0xFFu8, 0xFEu8])
+
+    assert NcType.Byte.c_api_name() == "NC_BYTE"
+    assert NcType.Char.c_api_name() == "NC_CHAR"
+    assert NcType.Short.c_api_name() == "NC_SHORT"
+    assert NcType.Int.c_api_name() == "NC_INT"
+    assert NcType.Float.c_api_name() == "NC_FLOAT"
+    assert NcType.Double.c_api_name() == "NC_DOUBLE"
+    assert NcType.Byte.byte_size() == 1u64
+    assert NcType.Char.byte_size() == 1u64
+    assert NcType.Short.byte_size() == 2u64
+    assert NcType.Int.byte_size() == 4u64
+    assert NcType.Float.byte_size() == 4u64
+    assert NcType.Double.byte_size() == 8u64
+}
+
+priv fn parse_err(buf: [u8]) -> Option<NetCdfError> {
+    let r: Result<NetCdfView, NetCdfError> = try { NetCdfView.parse(buf)? }
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "header_corruptions_truncations_and_overflow_guards" {
+    // 1. Truncated magic
+    assert parse_err([0x43u8, 0x44u8, 0x46u8]) is .Some(.Truncated { .. })
+
+    // 2. Bad magic
+    assert parse_err([0x48u8, 0x44u8, 0x46u8, 1u8, 0u8, 0u8, 0u8, 0u8]) == .Some(.InvalidMagic)
+
+    // 3. Unsupported version
+    assert parse_err([0x43u8, 0x44u8, 0x46u8, 5u8, 0u8, 0u8, 0u8, 0u8]) == .Some(.UnsupportedVersion { version: 5u8 })
+
+    // 4. Negative numrecs (0x80000000 != STREAMING)
+    assert parse_err([0x43u8, 0x44u8, 0x46u8, 1u8, 0x80u8, 0u8, 0u8, 0u8]) == .Some(.InvalidNumRecs { raw: 0x8000_0000u32 })
+
+    // 5. Invalid section tag (ABSENT tag 0 with count 1)
+    let b5: std.bytes.Bytes = std.bytes.Bytes.new()
+    b5.push_str("CDF")
+    b5.push_byte(1u8)
+    b5.push_u32_be(0u32)
+    b5.push_u32_be(0u32)
+    b5.push_u32_be(1u32)
+    assert parse_err(b5.view_of()) is .Some(.InvalidSectionTag { .. })
+
+    // 6. Non-zero header padding byte in dimension name
+    let b6: std.bytes.Bytes = std.bytes.Bytes.new()
+    b6.push_str("CDF")
+    b6.push_byte(1u8)
+    b6.push_u32_be(0u32)
+    b6.push_u32_be(NC_DIMENSION)
+    b6.push_u32_be(1u32)
+    b6.push_u32_be(1u32)
+    b6.push_byte(120u8) // 'x'
+    b6.push_byte(0u8)
+    b6.push_byte(0xFFu8) // bad non-zero pad!
+    b6.push_byte(0u8)
+    b6.push_u32_be(4u32)
+    b6.push_u32_be(0u32)
+    b6.push_u32_be(0u32)
+    b6.push_u32_be(0u32)
+    b6.push_u32_be(0u32)
+    assert parse_err(b6.view_of()) is .Some(.InvalidZeroPadding { .. })
+
+    // 7. Multiple unlimited dimensions
+    let b7: std.bytes.Bytes = std.bytes.Bytes.new()
+    b7.push_str("CDF")
+    b7.push_byte(1u8)
+    b7.push_u32_be(0u32)
+    b7.push_u32_be(NC_DIMENSION)
+    b7.push_u32_be(2u32)
+    push_raw_name(mut b7, "t1")
+    b7.push_u32_be(0u32)
+    push_raw_name(mut b7, "t2")
+    b7.push_u32_be(0u32)
+    assert parse_err(b7.view_of()) == .Some(.MultipleUnlimitedDimensions { first_id: 0u32, second_id: 1u32 })
+
+    // 8. Unlimited dim not at axis 0
+    let b8: std.bytes.Bytes = std.bytes.Bytes.new()
+    b8.push_str("CDF")
+    b8.push_byte(1u8)
+    b8.push_u32_be(1u32)
+    b8.push_u32_be(NC_DIMENSION)
+    b8.push_u32_be(2u32)
+    push_raw_name(mut b8, "x")
+    b8.push_u32_be(4u32)
+    push_raw_name(mut b8, "t")
+    b8.push_u32_be(0u32)
+    b8.push_u32_be(0u32)
+    b8.push_u32_be(0u32)
+    b8.push_u32_be(NC_VARIABLE)
+    b8.push_u32_be(1u32)
+    push_raw_name(mut b8, "v")
+    b8.push_u32_be(2u32)
+    b8.push_u32_be(0u32)
+    b8.push_u32_be(1u32) // unlimited dim at slot 1!
+    assert parse_err(b8.view_of()) == .Some(.UnlimitedDimNotFirst { dim_id: 1u32, position: 1u32 })
+
+    // 9. Dimension product integer overflow (3 dims each 0x7FFFFFFC -> > u64::MAX)
+    let b9: std.bytes.Bytes = std.bytes.Bytes.new()
+    b9.push_str("CDF")
+    b9.push_byte(2u8)
+    b9.push_u32_be(0u32)
+    b9.push_u32_be(NC_DIMENSION)
+    b9.push_u32_be(3u32)
+    push_raw_name(mut b9, "a")
+    b9.push_u32_be(NC_MAX_DIM_SIZE)
+    push_raw_name(mut b9, "b")
+    b9.push_u32_be(NC_MAX_DIM_SIZE)
+    push_raw_name(mut b9, "c")
+    b9.push_u32_be(NC_MAX_DIM_SIZE)
+    b9.push_u32_be(0u32)
+    b9.push_u32_be(0u32)
+    b9.push_u32_be(NC_VARIABLE)
+    b9.push_u32_be(1u32)
+    push_raw_name(mut b9, "huge")
+    b9.push_u32_be(3u32)
+    b9.push_u32_be(0u32)
+    b9.push_u32_be(1u32)
+    b9.push_u32_be(2u32)
+    assert parse_err(b9.view_of()) == .Some(.IntegerOverflow)
+
+    // 10. Misaligned vsize & offset inside header
+    let w10: NetCdfWriter = NetCdfWriter.classic()
+    let dx: u32 = w10.add_dim("x", 2u32)?
+    let vx: u32 = w10.add_var("vx", .Int, [dx])?
+    w10.set_var_i32(vx, [1i32, 2i32])?
+    let good10: Vec<u8> = w10.finish()?
+
+    // Corrupt vsize (8 bytes before data end, 12 bytes before file end)
+    let bad_vsize: Vec<u8> = good10.clone()
+    let v_pos: u64 = bad_vsize.len() - 16u64 // 8B data + 4B begin + 4B vsize
+    bad_vsize[v_pos + 3u64] = 3u8 // misaligned vsize
+    assert parse_err(bad_vsize.view_of()) is .Some(.InvalidVsize { .. })
+
+    // Corrupt begin_offset to point inside header (offset = 8)
+    let bad_off: Vec<u8> = good10.clone()
+    let o_pos: u64 = bad_off.len() - 12u64 // 8B data + 4B begin
+    bad_off[o_pos] = 0u8
+    bad_off[o_pos + 1u64] = 0u8
+    bad_off[o_pos + 2u64] = 0u8
+    bad_off[o_pos + 3u64] = 8u8
+    assert parse_err(bad_off.view_of()) == .Some(.InvalidOffset { offset: 8u64 })
+
+    // Truncate 1 byte off variable data
+    assert parse_err(good10.view_of()[0u64..good10.len() - 1u64]) is .Some(.DataOutOfBounds { .. })
+}
+
+test "header_unknown_nc_type_dim_id_oob_and_cdf2_negative_offset" {
+    // 1. Out-of-range dim_id >= dim_count
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_str("CDF")
+    b1.push_byte(1u8)
+    b1.push_u32_be(0u32)
+    b1.push_u32_be(NC_DIMENSION)
+    b1.push_u32_be(1u32)
+    push_raw_name(mut b1, "x")
+    b1.push_u32_be(2u32)
+    b1.push_u32_be(0u32)
+    b1.push_u32_be(0u32)
+    b1.push_u32_be(NC_VARIABLE)
+    b1.push_u32_be(1u32)
+    push_raw_name(mut b1, "v")
+    b1.push_u32_be(1u32)
+    b1.push_u32_be(5u32) // dim_id = 5 >= dim_count = 1
+    assert parse_err(b1.view_of()) == .Some(.DimensionIdOutOfRange { dim_id: 5u32, dim_count: 1u32 })
+
+    // 2. TooManyVarDims (ndims = 1025 > 1024)
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_str("CDF")
+    b2.push_byte(1u8)
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(NC_VARIABLE)
+    b2.push_u32_be(1u32)
+    push_raw_name(mut b2, "v")
+    b2.push_u32_be(1025u32)
+    assert parse_err(b2.view_of()) == .Some(.TooManyVarDims { count: 1025u32, max: NC_MAX_VAR_DIMS })
+
+    // 3. Unknown nc_type (7) in global attribute
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    b3.push_str("CDF")
+    b3.push_byte(1u8)
+    b3.push_u32_be(0u32)
+    b3.push_u32_be(0u32)
+    b3.push_u32_be(0u32)
+    b3.push_u32_be(NC_ATTRIBUTE)
+    b3.push_u32_be(1u32)
+    push_raw_name(mut b3, "bad")
+    b3.push_u32_be(7u32) // invalid nc_type
+    b3.push_u32_be(1u32)
+    assert parse_err(b3.view_of()) is .Some(.InvalidNcType { raw: 7u32, .. })
+
+    // 4. Negative 64-bit offset in CDF-2 (high bit set)
+    let w4: NetCdfWriter = NetCdfWriter.offset64()
+    let _ = w4.add_var("s", .Int, [])?
+    let b4: Vec<u8> = w4.finish()?
+    let off_pos: u64 = b4.len() - 12u64 // 4B data + 8B offset
+    b4[off_pos] = 0x80u8
+    assert parse_err(b4.view_of()) is .Some(.InvalidOffset { .. })
+}
+
+test "zero_record_unlimited_var_and_absent_data_tail" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    let dt: u32 = w.add_unlimited_dim("time", 0u32)?
+    let dx: u32 = w.add_dim("x", 4u32)?
+    let _ = w.add_var("series", .Float, [dt, dx])?
+    let raw: Vec<u8> = w.finish()?
+
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+    assert v.numrecs() == 0u64
+    assert v.record_size() == 16u64
+    let .Some(vs) = v.find_var("series") else { assert false; return }
+    assert vs.is_record_var
+    assert vs.slab_elems == 4u64
+    assert vs.total_elems == 0u64
+    assert vs.num_records == 0u64
+    let it: VarF32Iter = vs.iter_f32()?
+    assert it.is_empty()
+    assert it.next() is .None
+    let empty_dst: [f32; 0] = []
+    assert vs.read_f32_into(mut empty_dst)? == 0u64
+}
+
+test "attr_view_read_into_all_6_types_and_buffer_errors" {
+    let w: NetCdfWriter = NetCdfWriter.classic()
+    w.add_global_attr_i8("b", [1i8, -2i8])?
+    w.add_global_attr_char("c", "hi")?
+    w.add_global_attr_i16("s", [10i16, -20i16])?
+    w.add_global_attr_i32("i", [100i32, -200i32])?
+    w.add_global_attr_f32("f", [1.5f32, -2.5f32])?
+    w.add_global_attr_f64("d", [3.25f64, -4.5f64])?
+    let raw: Vec<u8> = w.finish()?
+    let v: NetCdfView = NetCdfView.parse(raw.view_of())?
+
+    let .Some(ab) = v.find_global_attr("b") else { assert false; return }
+    let .Some(ac) = v.find_global_attr("c") else { assert false; return }
+    let .Some(as16) = v.find_global_attr("s") else { assert false; return }
+    let .Some(ai32) = v.find_global_attr("i") else { assert false; return }
+    let .Some(af32) = v.find_global_attr("f") else { assert false; return }
+    let .Some(af64) = v.find_global_attr("d") else { assert false; return }
+
+    let ob: [i8; 2] = [0i8; 2]
+    let oc: [u8; 2] = [0u8; 2]
+    let os: [i16; 2] = [0i16; 2]
+    let oi: [i32; 2] = [0i32; 2]
+    let of32: [f32; 2] = [0.0f32; 2]
+    let of64: [f64; 2] = [0.0f64; 2]
+    assert ab.read_i8_into(mut ob)? == 2u64 && ob[1u64] == -2i8
+    assert ac.read_chars_into(mut oc)? == 2u64 && slice_eq(oc, "hi")
+    assert as16.read_i16_into(mut os)? == 2u64 && os[1u64] == -20i16
+    assert ai32.read_i32_into(mut oi)? == 2u64 && oi[1u64] == -200i32
+    assert af32.read_f32_into(mut of32)? == 2u64 && of32[1u64].to_bits() == (-2.5f32).to_bits()
+    assert af64.read_f64_into(mut of64)? == 2u64 && of64[1u64].to_bits() == (-4.5f64).to_bits()
+
+    let tiny: [i32; 1] = [0i32; 1]
+    let r_sm: Result<u64, NetCdfError> = try { ai32.read_i32_into(mut tiny)? }
+    assert r_sm == .Err(.BufferTooSmall { needed: 2u64, provided: 1u64 })
+}

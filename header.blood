@@ -1,0 +1,1357 @@
+/// Zero-allocation Unidata NetCDF-3 Classic (CDF-1 `"CDF\x01"`) and 64-bit Offset
+/// (CDF-2 `"CDF\x02"`) binary header parser and `@derive(Copy)` streaming views:
+/// `NetCdfView`, `DimIter` / `DimView`, `AttrIter` / `AttrView`, `VarIter` / `VarView`,
+/// and `DimIdIter`.
+///
+/// `NetCdfView.parse` validates the entire header, every dimension, global/variable
+/// attribute, variable definition, 4-byte zero padding, `recsize` (including the Unidata
+/// NetCDF-3 §2.2 single-record-variable unpadded byte/char/short rule), `STREAMING`
+/// record-count inference, and all data-region bounds up front with 0 heap allocations.
+namespace netcdf_cdf
+
+/// Stack cache size for O(1) dimension length lookups during header scanning.
+const DIM_CACHE_CAP: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Internal Zero-Alloc Header Parsing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn check_avail(buf: [u8], pos: u64, needed: u64) fails { NetCdfError } {
+    if pos > buf.len() || needed > buf.len() - pos {
+        let avail: u64 = if pos >= buf.len() { 0u64 } else { buf.len() - pos }
+        fail .Truncated { needed, available: avail }
+    }
+}
+
+priv fn read_non_neg_u32(buf: [u8], pos: u64) -> u32 fails { NetCdfError } {
+    check_avail(buf, pos, 4u64)?
+    let raw: u32 = load_u32_be(buf, pos)
+    if raw > NC_MAX_NON_NEG {
+        fail .NegativeCount { raw, offset: pos }
+    }
+    raw
+}
+
+priv fn check_zero_pad(buf: [u8], pos: u64, pad: u64) fails { NetCdfError } {
+    check_avail(buf, pos, pad)?
+    let i: u64 = 0u64
+    while i < pad {
+        if buf[pos + i] != 0u8 {
+            fail .InvalidZeroPadding { offset: pos + i }
+        }
+        i += 1u64
+    }
+}
+
+/// Validate a NetCDF-3 padded name string at `pos`, returning the byte offset immediately
+/// after the name and its 4-byte zero padding.
+priv fn scan_name(buf: [u8], pos: u64) -> u64 fails { NetCdfError } {
+    let nlen: u32 = read_non_neg_u32(buf, pos)?
+    let name_start: u64 = pos + 4u64
+    let nlen64: u64 = nlen.to_u64()
+    check_avail(buf, name_start, nlen64)?
+    let name: [u8] = buf[name_start..name_start + nlen64]
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: pos }
+    }
+    let after_name: u64 = name_start + nlen64
+    let pad: u64 = pad4_len(nlen64)
+    check_zero_pad(buf, after_name, pad)?
+    after_name + pad
+}
+
+/// Skip a pre-validated NetCDF-3 padded name string at `pos`.
+@inline(always)
+priv fn skip_valid_name(buf: [u8], pos: u64) -> u64 {
+    let nlen: u64 = load_u32_be(buf, pos).to_u64()
+    pos + 4u64 + nlen + pad4_len(nlen)
+}
+
+/// Read section `(tag, count)` header (`ABSENT` or `(expected_tag, count)`), returning
+/// `(count, next_pos)`.
+priv fn read_section_header(buf: [u8], pos: u64, expected_tag: u32) -> (u32, u64) fails { NetCdfError } {
+    check_avail(buf, pos, 8u64)?
+    let tag: u32 = load_u32_be(buf, pos)
+    let cnt: u32 = load_u32_be(buf, pos + 4u64)
+    if tag == NC_ABSENT && cnt == 0u32 {
+        return (0u32, pos + 8u64)
+    }
+    if tag != expected_tag {
+        fail .InvalidSectionTag { tag, count: cnt, offset: pos }
+    }
+    if cnt > NC_MAX_NON_NEG {
+        fail .NegativeCount { raw: cnt, offset: pos + 4u64 }
+    }
+    (cnt, pos + 8u64)
+}
+
+/// Validate an attribute list starting at `pos`, returning `(count, entries_offset, end_pos)`.
+priv fn scan_attr_list(buf: [u8], pos: u64) -> (u32, u64, u64) fails { NetCdfError } {
+    let (count, entries_off): (u32, u64) = read_section_header(buf, pos, NC_ATTRIBUTE)?
+    let cur: u64 = entries_off
+    let i: u32 = 0u32
+    while i < count {
+        cur = scan_name(buf, cur)?
+        check_avail(buf, cur, 8u64)?
+        let raw_ty: u32 = load_u32_be(buf, cur)
+        let nc_ty: NcType = NcType.from_raw(raw_ty, cur)?
+        let nelems: u32 = read_non_neg_u32(buf, cur + 4u64)?
+        cur += 8u64
+        let val_bytes: u64 = checked_mul_u64(nelems.to_u64(), nc_ty.byte_size())?
+        check_avail(buf, cur, val_bytes)?
+        cur += val_bytes
+        let pad: u64 = pad4_len(val_bytes)
+        check_zero_pad(buf, cur, pad)?
+        cur += pad
+        i += 1u32
+    }
+    (count, entries_off, cur)
+}
+
+/// Skip a pre-validated attribute list starting at `pos`, returning `(count, entries_offset, end_pos)`.
+priv fn skip_valid_attr_list(buf: [u8], pos: u64) -> (u32, u64, u64) {
+    let tag: u32 = load_u32_be(buf, pos)
+    let cnt: u32 = load_u32_be(buf, pos + 4u64)
+    let entries_off: u64 = pos + 8u64
+    if tag == NC_ABSENT || cnt == 0u32 {
+        return (0u32, entries_off, entries_off)
+    }
+    let cur: u64 = entries_off
+    let i: u32 = 0u32
+    while i < cnt {
+        cur = skip_valid_name(buf, cur)
+        let raw_ty: u32 = load_u32_be(buf, cur)
+        let elem_sz: u64 = raw_type_byte_size(raw_ty)
+        let nelems: u64 = load_u32_be(buf, cur + 4u64).to_u64()
+        cur += 8u64
+        let vbytes: u64 = nelems * elem_sz
+        cur += vbytes + pad4_len(vbytes)
+        i += 1u32
+    }
+    (cnt, entries_off, cur)
+}
+
+@inline(always)
+priv fn raw_type_byte_size(raw_ty: u32) -> u64 {
+    match raw_ty {
+        1u32 => 1u64,
+        2u32 => 1u64,
+        3u32 => 2u64,
+        4u32 => 4u64,
+        5u32 => 4u64,
+        _ => 8u64,
+    }
+}
+
+@inline(always)
+priv fn raw_type_unchecked(raw_ty: u32) -> NcType {
+    match raw_ty {
+        1u32 => .Byte,
+        2u32 => .Char,
+        3u32 => .Short,
+        4u32 => .Int,
+        5u32 => .Float,
+        _ => .Double,
+    }
+}
+
+/// Look up the raw header length of dimension `target_id` from a pre-validated dim list.
+priv fn scan_dim_raw_len(buf: [u8], dim_list_off: u64, target_id: u32) -> u32 {
+    let cur: u64 = dim_list_off
+    let i: u32 = 0u32
+    while i < target_id {
+        cur = skip_valid_name(buf, cur) + 4u64
+        i += 1u32
+    }
+    let after_name: u64 = skip_valid_name(buf, cur)
+    load_u32_be(buf, after_name)
+}
+
+// ---------------------------------------------------------------------------
+// Dimension View & Zero-Alloc Iterator (`DimView`, `DimIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a NetCDF-3 dimension entry.
+///
+/// For fixed dimensions, `is_unlimited` is `false` and `len == raw_len.to_u64()`.
+/// For the `UNLIMITED` record dimension, `is_unlimited` is `true`, `raw_len == 0`,
+/// and `len` reports the dataset's resolved `numrecs`.
+@derive(Copy, Eq)
+pub struct DimView {
+    /// Zero-based dimension index in the header dimension table.
+    pub id: u32
+    /// Raw UTF-8 dimension name bytes borrowed directly from the input buffer.
+    pub name: [u8]
+    /// Resolved dimension length (`numrecs` when `is_unlimited`, else fixed length `>= 1`).
+    pub len: u64
+    /// Raw wire `dim_length` field (`0` for `UNLIMITED`, `>= 1` for fixed).
+    pub raw_len: u32
+    /// True iff this is the dataset's `UNLIMITED` (record) dimension (`raw_len == 0`).
+    pub is_unlimited: bool
+}
+
+/// Zero-allocation streaming iterator over NetCDF-3 dimensions (`NC_DIMENSION`).
+@derive(Copy)
+pub struct DimIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv next_id: u32
+    priv remaining: u32
+    priv numrecs: u64
+}
+
+/// Number of remaining dimensions in this iterator.
+@inline(always)
+pub fn DimIter.len(it: DimIter) -> u32 { it.remaining }
+
+/// True when no dimensions remain.
+@inline(always)
+pub fn DimIter.is_empty(it: DimIter) -> bool { it.remaining == 0u32 }
+
+/// Yield the next `DimView` without allocating.
+pub fn DimIter.next(mut it: DimIter) -> Option<DimView> from { it } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let id: u32 = it.next_id
+    let nlen: u64 = load_u32_be(it.buf, it.pos).to_u64()
+    let name_start: u64 = it.pos + 4u64
+    let len_off: u64 = name_start + nlen + pad4_len(nlen)
+    let raw_len: u32 = load_u32_be(it.buf, len_off)
+    it.pos = len_off + 4u64
+    it.next_id = id + 1u32
+    it.remaining -= 1u32
+    let is_unlim: bool = raw_len == 0u32
+    let resolved_len: u64 = if is_unlim { it.numrecs } else { raw_len.to_u64() }
+    .Some(DimView {
+        id,
+        name: it.buf[name_start..name_start + nlen],
+        len: resolved_len,
+        raw_len,
+        is_unlimited: is_unlim,
+    })
+}
+
+/// Internal zero-alloc helper to find a dimension by name directly from `buf`.
+priv fn find_dim_in_buf(
+    buf: [u8],
+    start_pos: u64,
+    start_id: u32,
+    count: u32,
+    numrecs: u64,
+    name: [u8],
+) -> Option<DimView> from { buf } {
+    let pos: u64 = start_pos
+    let id: u32 = start_id
+    let rem: u32 = count
+    while rem > 0u32 {
+        let nlen: u64 = load_u32_be(buf, pos).to_u64()
+        let name_start: u64 = pos + 4u64
+        let len_off: u64 = name_start + nlen + pad4_len(nlen)
+        let raw_len: u32 = load_u32_be(buf, len_off)
+        if slice_eq(buf[name_start..name_start + nlen], name) {
+            let is_unlim: bool = raw_len == 0u32
+            let resolved_len: u64 = if is_unlim { numrecs } else { raw_len.to_u64() }
+            return .Some(DimView {
+                id,
+                name: buf[name_start..name_start + nlen],
+                len: resolved_len,
+                raw_len,
+                is_unlimited: is_unlim,
+            })
+        }
+        pos = len_off + 4u64
+        id += 1u32
+        rem -= 1u32
+    }
+    .None
+}
+
+/// Find the first dimension matching `name`, returning `.None` if absent.
+pub fn DimIter.find(it: DimIter, name: [u8]) -> Option<DimView> from { it } {
+    find_dim_in_buf(it.buf, it.pos, it.next_id, it.remaining, it.numrecs, name)
+}
+
+// ---------------------------------------------------------------------------
+// Attribute View & Zero-Alloc Iterator (`AttrView`, `AttrIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a global or per-variable NetCDF-3 attribute (`NC_ATTRIBUTE`).
+@derive(Copy, Eq)
+pub struct AttrView {
+    /// Raw UTF-8 attribute name bytes borrowed from the input buffer.
+    pub name: [u8]
+    /// NetCDF-3 element data type (`NC_BYTE` .. `NC_DOUBLE`).
+    pub nc_type: NcType
+    /// Number of typed elements stored in this attribute.
+    pub len: u32
+    /// Exact big-endian element payload bytes (`len * nc_type.byte_size()`, excluding 4B padding).
+    pub raw_values: [u8]
+}
+
+/// Return raw `NC_CHAR` bytes of this attribute (zero-copy slice), checking `nc_type == .Char`.
+pub fn AttrView.as_chars(a: AttrView) -> [u8] from { a } fails { NetCdfError } {
+    if a.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: a.nc_type }
+    }
+    a.raw_values
+}
+
+/// Return the `i`-th `NC_BYTE` (`i8`) element of this attribute.
+@inline(always)
+pub fn AttrView.get_i8(a: AttrView, index: u64) -> i8 fails { NetCdfError } {
+    if a.nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: a.nc_type }
+    }
+    if index >= a.len.to_u64() {
+        fail .IndexOutOfBounds { index, limit: a.len.to_u64() }
+    }
+    load_i8(a.raw_values, index)
+}
+
+/// Return the `i`-th `NC_CHAR` (`u8`) element of this attribute.
+@inline(always)
+pub fn AttrView.get_u8(a: AttrView, index: u64) -> u8 fails { NetCdfError } {
+    if a.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: a.nc_type }
+    }
+    if index >= a.len.to_u64() {
+        fail .IndexOutOfBounds { index, limit: a.len.to_u64() }
+    }
+    a.raw_values[index]
+}
+
+/// Return the `i`-th `NC_SHORT` (`i16`) element of this attribute.
+@inline(always)
+pub fn AttrView.get_i16(a: AttrView, index: u64) -> i16 fails { NetCdfError } {
+    if a.nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: a.nc_type }
+    }
+    if index >= a.len.to_u64() {
+        fail .IndexOutOfBounds { index, limit: a.len.to_u64() }
+    }
+    load_i16_be(a.raw_values, index * 2u64)
+}
+
+/// Return the `i`-th `NC_INT` (`i32`) element of this attribute.
+@inline(always)
+pub fn AttrView.get_i32(a: AttrView, index: u64) -> i32 fails { NetCdfError } {
+    if a.nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: a.nc_type }
+    }
+    if index >= a.len.to_u64() {
+        fail .IndexOutOfBounds { index, limit: a.len.to_u64() }
+    }
+    load_i32_be(a.raw_values, index * 4u64)
+}
+
+/// Return the `i`-th `NC_FLOAT` (`f32`) element of this attribute.
+@inline(always)
+pub fn AttrView.get_f32(a: AttrView, index: u64) -> f32 fails { NetCdfError } {
+    if a.nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: a.nc_type }
+    }
+    if index >= a.len.to_u64() {
+        fail .IndexOutOfBounds { index, limit: a.len.to_u64() }
+    }
+    load_f32_be(a.raw_values, index * 4u64)
+}
+
+/// Return the `i`-th `NC_DOUBLE` (`f64`) element of this attribute.
+@inline(always)
+pub fn AttrView.get_f64(a: AttrView, index: u64) -> f64 fails { NetCdfError } {
+    if a.nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: a.nc_type }
+    }
+    if index >= a.len.to_u64() {
+        fail .IndexOutOfBounds { index, limit: a.len.to_u64() }
+    }
+    load_f64_be(a.raw_values, index * 8u64)
+}
+
+/// Decode all `NC_BYTE` attribute elements into `dst`, returning the number of elements written.
+pub fn AttrView.read_i8_into(a: AttrView, mut dst: [i8]) -> u64 fails { NetCdfError } {
+    if a.nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: a.nc_type }
+    }
+    let n: u64 = a.len.to_u64()
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_i8(a.raw_values, i)
+        i += 1u64
+    }
+    n
+}
+
+/// Copy all `NC_CHAR` attribute bytes into `dst`, returning the number of bytes written.
+pub fn AttrView.read_chars_into(a: AttrView, mut dst: [u8]) -> u64 fails { NetCdfError } {
+    if a.nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: a.nc_type }
+    }
+    let n: u64 = a.len.to_u64()
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = a.raw_values[i]
+        i += 1u64
+    }
+    n
+}
+
+/// Decode all `NC_SHORT` attribute elements into `dst`, returning the number of elements written.
+pub fn AttrView.read_i16_into(a: AttrView, mut dst: [i16]) -> u64 fails { NetCdfError } {
+    if a.nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: a.nc_type }
+    }
+    let n: u64 = a.len.to_u64()
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_i16_be(a.raw_values, i * 2u64)
+        i += 1u64
+    }
+    n
+}
+
+/// Decode all `NC_INT` attribute elements into `dst`, returning the number of elements written.
+pub fn AttrView.read_i32_into(a: AttrView, mut dst: [i32]) -> u64 fails { NetCdfError } {
+    if a.nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: a.nc_type }
+    }
+    let n: u64 = a.len.to_u64()
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_i32_be(a.raw_values, i * 4u64)
+        i += 1u64
+    }
+    n
+}
+
+/// Decode all `NC_FLOAT` attribute elements into `dst`, returning the number of elements written.
+pub fn AttrView.read_f32_into(a: AttrView, mut dst: [f32]) -> u64 fails { NetCdfError } {
+    if a.nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: a.nc_type }
+    }
+    let n: u64 = a.len.to_u64()
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_f32_be(a.raw_values, i * 4u64)
+        i += 1u64
+    }
+    n
+}
+
+/// Decode all `NC_DOUBLE` attribute elements into `dst`, returning the number of elements written.
+pub fn AttrView.read_f64_into(a: AttrView, mut dst: [f64]) -> u64 fails { NetCdfError } {
+    if a.nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: a.nc_type }
+    }
+    let n: u64 = a.len.to_u64()
+    if dst.len() < n {
+        fail .BufferTooSmall { needed: n, provided: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = load_f64_be(a.raw_values, i * 8u64)
+        i += 1u64
+    }
+    n
+}
+
+/// Zero-allocation streaming iterator over global or per-variable attributes (`NC_ATTRIBUTE`).
+@derive(Copy)
+pub struct AttrIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv remaining: u32
+}
+
+/// Number of remaining attributes in this iterator.
+@inline(always)
+pub fn AttrIter.len(it: AttrIter) -> u32 { it.remaining }
+
+/// True when no attributes remain.
+@inline(always)
+pub fn AttrIter.is_empty(it: AttrIter) -> bool { it.remaining == 0u32 }
+
+/// Yield the next `AttrView` without allocating.
+pub fn AttrIter.next(mut it: AttrIter) -> Option<AttrView> from { it } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let nlen: u64 = load_u32_be(it.buf, it.pos).to_u64()
+    let name_start: u64 = it.pos + 4u64
+    let ty_off: u64 = name_start + nlen + pad4_len(nlen)
+    let nc_type: NcType = raw_type_unchecked(load_u32_be(it.buf, ty_off))
+    let nelems: u32 = load_u32_be(it.buf, ty_off + 4u64)
+    let val_start: u64 = ty_off + 8u64
+    let val_bytes: u64 = nelems.to_u64() * nc_type.byte_size()
+    it.pos = val_start + val_bytes + pad4_len(val_bytes)
+    it.remaining -= 1u32
+    .Some(AttrView {
+        name: it.buf[name_start..name_start + nlen],
+        nc_type,
+        len: nelems,
+        raw_values: it.buf[val_start..val_start + val_bytes],
+    })
+}
+
+/// Internal zero-alloc helper to find an attribute by name directly from `buf`.
+priv fn find_attr_in_buf(
+    buf: [u8],
+    start_pos: u64,
+    count: u32,
+    name: [u8],
+) -> Option<AttrView> from { buf } {
+    let pos: u64 = start_pos
+    let rem: u32 = count
+    while rem > 0u32 {
+        let nlen: u64 = load_u32_be(buf, pos).to_u64()
+        let name_start: u64 = pos + 4u64
+        let ty_off: u64 = name_start + nlen + pad4_len(nlen)
+        let nc_type: NcType = raw_type_unchecked(load_u32_be(buf, ty_off))
+        let nelems: u32 = load_u32_be(buf, ty_off + 4u64)
+        let val_start: u64 = ty_off + 8u64
+        let val_bytes: u64 = nelems.to_u64() * nc_type.byte_size()
+        if slice_eq(buf[name_start..name_start + nlen], name) {
+            return .Some(AttrView {
+                name: buf[name_start..name_start + nlen],
+                nc_type,
+                len: nelems,
+                raw_values: buf[val_start..val_start + val_bytes],
+            })
+        }
+        pos = val_start + val_bytes + pad4_len(val_bytes)
+        rem -= 1u32
+    }
+    .None
+}
+
+/// Find the first attribute matching `name`, returning `.None` if absent.
+pub fn AttrIter.find(it: AttrIter, name: [u8]) -> Option<AttrView> from { it } {
+    find_attr_in_buf(it.buf, it.pos, it.remaining, name)
+}
+
+// ---------------------------------------------------------------------------
+// Variable Dimension ID Iterator & Variable View (`DimIdIter`, `VarView`, `VarIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over a variable's dimension IDs (`dim_ids`).
+@derive(Copy)
+pub struct DimIdIter {
+    priv buf: [u8]
+    priv base_offset: u64
+    priv pos: u32
+    priv count: u32
+}
+
+/// Number of remaining dimension IDs.
+@inline(always)
+pub fn DimIdIter.len(it: DimIdIter) -> u32 { it.count - it.pos }
+
+/// True when no dimension IDs remain.
+@inline(always)
+pub fn DimIdIter.is_empty(it: DimIdIter) -> bool { it.pos >= it.count }
+
+/// Yield the next `dim_id: u32`.
+@inline(always)
+pub fn DimIdIter.next(mut it: DimIdIter) -> Option<u32> {
+    if it.pos >= it.count {
+        return .None
+    }
+    let idx: u32 = it.pos
+    it.pos = idx + 1u32
+    .Some(load_u32_be(it.buf, it.base_offset + idx.to_u64() * 4u64))
+}
+
+/// Random-access lookup of dimension ID at axis `axis`.
+@inline(always)
+pub fn DimIdIter.get(it: DimIdIter, axis: u32) -> Option<u32> {
+    if axis >= it.count {
+        return .None
+    }
+    .Some(load_u32_be(it.buf, it.base_offset + axis.to_u64() * 4u64))
+}
+
+/// Zero-allocation view of a NetCDF-3 variable (`NC_VARIABLE`), carrying all metadata
+/// required for direct fixed-variable and `UNLIMITED` record-variable data decoding.
+@derive(Copy)
+pub struct VarView {
+    /// Zero-based variable index in the header variable table.
+    pub id: u32
+    /// Raw UTF-8 variable name bytes borrowed from the input buffer.
+    pub name: [u8]
+    /// Number of dimensions (rank; `0` for 0-D scalar variables).
+    pub ndims: u32
+    /// Number of per-variable attributes.
+    pub attr_count: u32
+    /// Element data type (`NC_BYTE` .. `NC_DOUBLE`).
+    pub nc_type: NcType
+    /// Raw header `vsize` field (4-byte padded slab byte size, or `0xFFFFFFFF` if indeterminate).
+    pub vsize: u32
+    /// Byte offset from the start of the NetCDF-3 file where this variable's data begins.
+    pub begin_offset: u64
+    /// True iff this variable's leading dimension is the `UNLIMITED` (record) dimension.
+    pub is_record_var: bool
+    /// Number of elements per record slab (for fixed variables, equals `total_elems`).
+    pub slab_elems: u64
+    /// Total number of elements across all records (`slab_elems * num_records` for record vars).
+    pub total_elems: u64
+    /// Number of records (`view.numrecs` for record vars, `1` for fixed vars).
+    pub num_records: u64
+    /// Effective byte stride between successive records (`0` for fixed vars; unpadded slab bytes
+    /// for a single byte/char/short record variable per Unidata NetCDF-3 §2.2, else `recsize`).
+    pub record_stride: u64
+    priv dim_ids_offset: u64
+    priv attr_list_offset: u64
+    priv buf: [u8]
+}
+
+/// Zero-alloc iterator over this variable's `dim_ids`.
+@inline(always)
+pub fn VarView.dim_ids(v: VarView) -> DimIdIter from { v } {
+    DimIdIter {
+        buf: v.buf,
+        base_offset: v.dim_ids_offset,
+        pos: 0u32,
+        count: v.ndims,
+    }
+}
+
+/// Zero-alloc iterator over this variable's per-variable attributes.
+@inline(always)
+pub fn VarView.attrs(v: VarView) -> AttrIter from { v } {
+    AttrIter {
+        buf: v.buf,
+        pos: v.attr_list_offset,
+        remaining: v.attr_count,
+    }
+}
+
+/// Find a per-variable attribute by exact byte name.
+pub fn VarView.find_attr(v: VarView, name: [u8]) -> Option<AttrView> from { v } {
+    find_attr_in_buf(v.buf, v.attr_list_offset, v.attr_count, name)
+}
+
+/// Unpadded byte size of one slab (`slab_elems * nc_type.byte_size()`).
+@inline(always)
+pub fn VarView.slab_byte_size(v: VarView) -> u64 {
+    v.slab_elems * v.nc_type.byte_size()
+}
+
+/// Padded 4-byte aligned byte size of one slab.
+@inline(always)
+pub fn VarView.padded_slab_byte_size(v: VarView) -> u64 {
+    let raw: u64 = v.slab_elems * v.nc_type.byte_size()
+    raw + pad4_len(raw)
+}
+
+/// Zero-allocation streaming iterator over NetCDF-3 variables (`NC_VARIABLE`).
+@derive(Copy)
+pub struct VarIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv next_id: u32
+    priv remaining: u32
+    priv version: NcVersion
+    priv dim_list_offset: u64
+    priv unlimited_dim_id: Option<u32>
+    priv numrecs: u64
+    priv record_size: u64
+    priv dim_cache: [u32; 32]
+    priv dim_cache_len: u32
+}
+
+/// Number of remaining variables in this iterator.
+@inline(always)
+pub fn VarIter.len(it: VarIter) -> u32 { it.remaining }
+
+/// True when no variables remain.
+@inline(always)
+pub fn VarIter.is_empty(it: VarIter) -> bool { it.remaining == 0u32 }
+
+/// Decode a pre-validated variable entry at `pos`, returning `(view, next_pos)`.
+priv fn decode_var_entry(
+    buf: [u8],
+    pos: u64,
+    id: u32,
+    version: NcVersion,
+    dim_list_offset: u64,
+    unlimited_dim_id: Option<u32>,
+    numrecs: u64,
+    record_size: u64,
+    dim_cache: [u32; 32],
+    dim_cache_len: u32,
+) -> (VarView, u64) from { buf } {
+    let nlen: u64 = load_u32_be(buf, pos).to_u64()
+    let name_start: u64 = pos + 4u64
+    let ndims_off: u64 = name_start + nlen + pad4_len(nlen)
+    let ndims: u32 = load_u32_be(buf, ndims_off)
+    let dim_ids_offset: u64 = ndims_off + 4u64
+
+    let is_record_var: bool = if ndims > 0u32 {
+        if unlimited_dim_id is .Some(uid) {
+            load_u32_be(buf, dim_ids_offset) == uid
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    let slab_elems: u64 = 1u64
+    let di: u32 = if is_record_var { 1u32 } else { 0u32 }
+    while di < ndims {
+        let dim_id: u32 = load_u32_be(buf, dim_ids_offset + di.to_u64() * 4u64)
+        let dlen: u32 = if dim_id < dim_cache_len {
+            dim_cache[dim_id.to_u64()]
+        } else {
+            scan_dim_raw_len(buf, dim_list_offset, dim_id)
+        }
+        slab_elems = slab_elems * dlen.to_u64()
+        di += 1u32
+    }
+
+    let vatt_off: u64 = dim_ids_offset + ndims.to_u64() * 4u64
+    let (attr_count, attr_list_offset, after_attrs): (u32, u64, u64) =
+        skip_valid_attr_list(buf, vatt_off)
+
+    let nc_type: NcType = raw_type_unchecked(load_u32_be(buf, after_attrs))
+    let vsize: u32 = load_u32_be(buf, after_attrs + 4u64)
+    let off_pos: u64 = after_attrs + 8u64
+    let begin_offset: u64 = match version {
+        .Classic => load_u32_be(buf, off_pos).to_u64(),
+        .Offset64Bit => load_u64_be(buf, off_pos),
+    }
+
+    let next_pos: u64 = off_pos + version.offset_byte_size()
+    let num_records: u64 = if is_record_var { numrecs } else { 1u64 }
+    let total_elems: u64 = if is_record_var { slab_elems * numrecs } else { slab_elems }
+    let record_stride: u64 = if is_record_var { record_size } else { 0u64 }
+
+    let view: VarView = VarView {
+        id,
+        name: buf[name_start..name_start + nlen],
+        ndims,
+        attr_count,
+        nc_type,
+        vsize,
+        begin_offset,
+        is_record_var,
+        slab_elems,
+        total_elems,
+        num_records,
+        record_stride,
+        dim_ids_offset,
+        attr_list_offset,
+        buf,
+    }
+    (view, next_pos)
+}
+
+/// Yield the next `VarView` without allocating.
+pub fn VarIter.next(mut it: VarIter) -> Option<VarView> from { it } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let id: u32 = it.next_id
+    let start_pos: u64 = it.pos
+    let nlen: u64 = load_u32_be(it.buf, start_pos).to_u64()
+    let name_start: u64 = start_pos + 4u64
+    let ndims_off: u64 = name_start + nlen + pad4_len(nlen)
+    let ndims: u32 = load_u32_be(it.buf, ndims_off)
+    let dim_ids_offset: u64 = ndims_off + 4u64
+    let vatt_off: u64 = dim_ids_offset + ndims.to_u64() * 4u64
+    let (_, _, after_attrs): (u32, u64, u64) = skip_valid_attr_list(it.buf, vatt_off)
+    let next_pos: u64 = after_attrs + 8u64 + it.version.offset_byte_size()
+
+    it.pos = next_pos
+    it.next_id = id + 1u32
+    it.remaining -= 1u32
+
+    let (view, _): (VarView, u64) = decode_var_entry(
+        it.buf,
+        start_pos,
+        id,
+        it.version,
+        it.dim_list_offset,
+        it.unlimited_dim_id,
+        it.numrecs,
+        it.record_size,
+        it.dim_cache,
+        it.dim_cache_len,
+    )
+    .Some(view)
+}
+
+/// Internal zero-alloc helper to find a variable by name directly from `buf`.
+priv fn find_var_in_buf(
+    buf: [u8],
+    start_pos: u64,
+    start_id: u32,
+    count: u32,
+    version: NcVersion,
+    dim_list_offset: u64,
+    unlimited_dim_id: Option<u32>,
+    numrecs: u64,
+    record_size: u64,
+    dim_cache: [u32; 32],
+    dim_cache_len: u32,
+    name: [u8],
+) -> Option<VarView> from { buf } {
+    let pos: u64 = start_pos
+    let id: u32 = start_id
+    let rem: u32 = count
+    while rem > 0u32 {
+        let nlen: u64 = load_u32_be(buf, pos).to_u64()
+        let name_start: u64 = pos + 4u64
+        if slice_eq(buf[name_start..name_start + nlen], name) {
+            let (view, _): (VarView, u64) = decode_var_entry(
+                buf,
+                pos,
+                id,
+                version,
+                dim_list_offset,
+                unlimited_dim_id,
+                numrecs,
+                record_size,
+                dim_cache,
+                dim_cache_len,
+            )
+            return .Some(view)
+        }
+        let ndims_off: u64 = name_start + nlen + pad4_len(nlen)
+        let ndims: u32 = load_u32_be(buf, ndims_off)
+        let vatt_off: u64 = ndims_off + 4u64 + ndims.to_u64() * 4u64
+        let (_, _, after_attrs): (u32, u64, u64) = skip_valid_attr_list(buf, vatt_off)
+        pos = after_attrs + 8u64 + version.offset_byte_size()
+        id += 1u32
+        rem -= 1u32
+    }
+    .None
+}
+
+/// Find the first variable matching `name`, returning `.None` if absent.
+pub fn VarIter.find(it: VarIter, name: [u8]) -> Option<VarView> from { it } {
+    find_var_in_buf(
+        it.buf,
+        it.pos,
+        it.next_id,
+        it.remaining,
+        it.version,
+        it.dim_list_offset,
+        it.unlimited_dim_id,
+        it.numrecs,
+        it.record_size,
+        it.dim_cache,
+        it.dim_cache_len,
+        name,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Dataset View (`NetCdfView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a validated NetCDF-3 Classic (CDF-1)
+/// or 64-bit Offset (CDF-2) binary buffer (`[u8]`).
+@derive(Copy)
+pub struct NetCdfView {
+    priv buf: [u8]
+    priv version: NcVersion
+    priv raw_numrecs: u32
+    priv numrecs: u64
+    priv is_streaming: bool
+    priv dim_list_offset: u64
+    priv dim_count: u32
+    priv unlimited_dim_id: Option<u32>
+    priv gatt_list_offset: u64
+    priv gatt_count: u32
+    priv var_list_offset: u64
+    priv var_count: u32
+    priv header_end: u64
+    priv record_var_count: u32
+    priv padded_record_size: u64
+    priv record_size: u64
+    priv single_unpadded_record_var: bool
+    priv first_record_begin: u64
+    priv dim_cache: [u32; 32]
+    priv dim_cache_len: u32
+}
+
+/// Parse and fully validate a NetCDF-3 Classic (CDF-1) or 64-bit Offset (CDF-2) buffer
+/// with zero heap allocations.
+pub fn NetCdfView.parse(buf: [u8]) -> NetCdfView from { buf } fails { NetCdfError } {
+    // 1. Magic ("CDF\x01" or "CDF\x02") + numrecs (8 bytes total)
+    check_avail(buf, 0u64, 8u64)?
+    if buf[0u64] != NC_MAGIC_0 || buf[1u64] != NC_MAGIC_1 || buf[2u64] != NC_MAGIC_2 {
+        fail .InvalidMagic
+    }
+    let version: NcVersion = NcVersion.from_raw(buf[3u64])?
+    let raw_numrecs: u32 = load_u32_be(buf, 4u64)
+    let is_streaming: bool = raw_numrecs == NC_STREAMING
+    if !is_streaming && raw_numrecs > NC_MAX_NON_NEG {
+        fail .InvalidNumRecs { raw: raw_numrecs }
+    }
+
+    // 2. Dimension list (NC_DIMENSION = 0x0000000A)
+    let (dim_count, dim_list_offset): (u32, u64) = read_section_header(buf, 8u64, NC_DIMENSION)?
+    let cur: u64 = dim_list_offset
+    let unlimited_dim_id: Option<u32> = .None
+    let dim_cache: [u32; 32] = [0u32; 32]
+    let dim_cache_len: u32 = 0u32
+
+    let di: u32 = 0u32
+    while di < dim_count {
+        cur = scan_name(buf, cur)?
+        let dlen: u32 = read_non_neg_u32(buf, cur)?
+        cur += 4u64
+        if dlen == 0u32 {
+            if unlimited_dim_id is .Some(first_id) {
+                fail .MultipleUnlimitedDimensions { first_id, second_id: di }
+            }
+            unlimited_dim_id = .Some(di)
+        }
+        if di.to_u64() < DIM_CACHE_CAP {
+            dim_cache[di.to_u64()] = dlen
+            dim_cache_len = di + 1u32
+        }
+        di += 1u32
+    }
+
+    // 3. Global attribute list (NC_ATTRIBUTE = 0x0000000C)
+    let (gatt_count, gatt_list_offset, after_gatts): (u32, u64, u64) = scan_attr_list(buf, cur)?
+    cur = after_gatts
+
+    // 4. Variable list (NC_VARIABLE = 0x0000000B)
+    let (var_count, var_list_offset): (u32, u64) = read_section_header(buf, cur, NC_VARIABLE)?
+    cur = var_list_offset
+
+    let record_var_count: u32 = 0u32
+    let padded_record_size: u64 = 0u64
+    let only_rec_raw_bytes: u64 = 0u64
+    let only_rec_type: NcType = .Int
+    let has_rec_begin: bool = false
+    let first_record_begin: u64 = 0u64
+
+    let vi: u32 = 0u32
+    while vi < var_count {
+        cur = scan_name(buf, cur)?
+        let ndims: u32 = read_non_neg_u32(buf, cur)?
+        cur += 4u64
+        if ndims > NC_MAX_VAR_DIMS {
+            fail .TooManyVarDims { count: ndims, max: NC_MAX_VAR_DIMS }
+        }
+        let dim_ids_bytes: u64 = checked_mul_u64(ndims.to_u64(), 4u64)?
+        check_avail(buf, cur, dim_ids_bytes)?
+
+        let is_record_var: bool = false
+        let slab_elems: u64 = 1u64
+        let axis: u32 = 0u32
+        while axis < ndims {
+            let dim_id: u32 = read_non_neg_u32(buf, cur + axis.to_u64() * 4u64)?
+            if dim_id >= dim_count {
+                fail .DimensionIdOutOfRange { dim_id, dim_count }
+            }
+            let is_unlim_axis: bool = if unlimited_dim_id is .Some(uid) {
+                dim_id == uid
+            } else {
+                false
+            }
+            if is_unlim_axis {
+                if axis != 0u32 {
+                    fail .UnlimitedDimNotFirst { dim_id, position: axis }
+                }
+                is_record_var = true
+            } else {
+                let dlen: u32 = if dim_id < dim_cache_len {
+                    dim_cache[dim_id.to_u64()]
+                } else {
+                    scan_dim_raw_len(buf, dim_list_offset, dim_id)
+                }
+                slab_elems = checked_mul_u64(slab_elems, dlen.to_u64())?
+            }
+            axis += 1u32
+        }
+        cur += dim_ids_bytes
+
+        // Per-variable attributes
+        let (_, _, after_vatts): (u32, u64, u64) = scan_attr_list(buf, cur)?
+        cur = after_vatts
+
+        // nc_type (4B) + vsize (4B) + begin (4B or 8B)
+        let tail_size: u64 = 8u64 + version.offset_byte_size()
+        check_avail(buf, cur, tail_size)?
+        let nc_type: NcType = NcType.from_raw(load_u32_be(buf, cur), cur)?
+        let vsize: u32 = load_u32_be(buf, cur + 4u64)
+        if vsize != NC_VSIZE_INDETERMINATE && (vsize & 3u32) != 0u32 {
+            fail .InvalidVsize { raw: vsize, offset: cur + 4u64 }
+        }
+        let begin_offset: u64 = match version {
+            .Classic => {
+                let off32: u32 = load_u32_be(buf, cur + 8u64)
+                if off32 > NC_MAX_NON_NEG {
+                    fail .InvalidOffset { offset: off32.to_u64() }
+                }
+                off32.to_u64()
+            }
+            .Offset64Bit => {
+                let off64: u64 = load_u64_be(buf, cur + 8u64)
+                if off64 > NC_MAX_NON_NEG_64 {
+                    fail .InvalidOffset { offset: off64 }
+                }
+                off64
+            }
+        }
+        cur += tail_size
+
+        let raw_slab_bytes: u64 = checked_mul_u64(slab_elems, nc_type.byte_size())?
+        let padded_slab_bytes: u64 = align4_u64(raw_slab_bytes)?
+        if is_record_var {
+            record_var_count += 1u32
+            padded_record_size = checked_add_u64(padded_record_size, padded_slab_bytes)?
+            only_rec_raw_bytes = raw_slab_bytes
+            only_rec_type = nc_type
+            if !has_rec_begin || begin_offset < first_record_begin {
+                first_record_begin = begin_offset
+                has_rec_begin = true
+            }
+        }
+        vi += 1u32
+    }
+
+    let header_end: u64 = cur
+    if !has_rec_begin {
+        first_record_begin = header_end
+    }
+
+    // 5. Effective record stride (Unidata NetCDF-3 §2.2 single-record-variable exception)
+    let single_unpadded_record_var: bool =
+        record_var_count == 1u32 && only_rec_type.byte_size() < 4u64 && (only_rec_raw_bytes & 3u64) != 0u64
+    let record_size: u64 = if record_var_count == 0u32 {
+        0u64
+    } else if record_var_count == 1u32 && only_rec_type.byte_size() < 4u64 {
+        only_rec_raw_bytes
+    } else {
+        padded_record_size
+    }
+
+    // 6. Resolve STREAMING (0xFFFFFFFF) numrecs from file length if necessary
+    let numrecs: u64 = if !is_streaming {
+        raw_numrecs.to_u64()
+    } else if unlimited_dim_id is .None || record_var_count == 0u32 {
+        0u64
+    } else {
+        if first_record_begin < header_end {
+            fail .InvalidOffset { offset: first_record_begin }
+        }
+        if first_record_begin > buf.len() {
+            fail .DataOutOfBounds {
+                offset: first_record_begin,
+                length: record_size,
+                file_len: buf.len(),
+            }
+        }
+        let avail: u64 = buf.len() - first_record_begin
+        if record_size == 0u64 || (avail % record_size) != 0u64 {
+            fail .InvalidStreamingSize { available: avail, record_size }
+        }
+        avail / record_size
+    }
+
+    // 7. Second pass: validate every variable's offset >= header_end and full data span bounds
+    let check_it: VarIter = VarIter {
+        buf,
+        pos: var_list_offset,
+        next_id: 0u32,
+        remaining: var_count,
+        version,
+        dim_list_offset,
+        unlimited_dim_id,
+        numrecs,
+        record_size,
+        dim_cache,
+        dim_cache_len,
+    }
+    loop {
+        let .Some(v) = check_it.next() else { break }
+        if v.begin_offset < header_end {
+            fail .InvalidOffset { offset: v.begin_offset }
+        }
+        let raw_slab_bytes: u64 = checked_mul_u64(v.slab_elems, v.nc_type.byte_size())?
+        if !v.is_record_var {
+            let end_off: u64 = checked_add_u64(v.begin_offset, raw_slab_bytes)?
+            if end_off > buf.len() {
+                fail .DataOutOfBounds {
+                    offset: v.begin_offset,
+                    length: raw_slab_bytes,
+                    file_len: buf.len(),
+                }
+            }
+        } else {
+            let _ = checked_mul_u64(v.slab_elems, numrecs)?
+            if numrecs == 0u64 {
+                if v.begin_offset > buf.len() {
+                    fail .DataOutOfBounds {
+                        offset: v.begin_offset,
+                        length: 0u64,
+                        file_len: buf.len(),
+                    }
+                }
+            } else {
+                let last_delta: u64 = checked_mul_u64(numrecs - 1u64, record_size)?
+                let last_start: u64 = checked_add_u64(v.begin_offset, last_delta)?
+                let last_end: u64 = checked_add_u64(last_start, raw_slab_bytes)?
+                if last_end > buf.len() {
+                    fail .DataOutOfBounds {
+                        offset: v.begin_offset,
+                        length: last_end - v.begin_offset,
+                        file_len: buf.len(),
+                    }
+                }
+            }
+        }
+    }
+
+    NetCdfView {
+        buf,
+        version,
+        raw_numrecs,
+        numrecs,
+        is_streaming,
+        dim_list_offset,
+        dim_count,
+        unlimited_dim_id,
+        gatt_list_offset,
+        gatt_count,
+        var_list_offset,
+        var_count,
+        header_end,
+        record_var_count,
+        padded_record_size,
+        record_size,
+        single_unpadded_record_var,
+        first_record_begin,
+        dim_cache,
+        dim_cache_len,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NetCdfView Accessors
+// ---------------------------------------------------------------------------
+
+/// NetCDF-3 format version (`Classic` CDF-1 or `Offset64Bit` CDF-2).
+@inline(always)
+pub fn NetCdfView.version(v: NetCdfView) -> NcVersion { v.version }
+
+/// Resolved record count (`numrecs`). For `STREAMING` files, computed from file length.
+@inline(always)
+pub fn NetCdfView.numrecs(v: NetCdfView) -> u64 { v.numrecs }
+
+/// Raw 32-bit `numrecs` header field (`0xFFFFFFFF` when `STREAMING`).
+@inline(always)
+pub fn NetCdfView.raw_numrecs(v: NetCdfView) -> u32 { v.raw_numrecs }
+
+/// True iff the header carried the `STREAMING` (`0xFFFFFFFF`) `numrecs` marker.
+@inline(always)
+pub fn NetCdfView.is_streaming(v: NetCdfView) -> bool { v.is_streaming }
+
+/// Byte offset immediately following the parsed header (minimum valid variable `begin_offset`).
+@inline(always)
+pub fn NetCdfView.header_end(v: NetCdfView) -> u64 { v.header_end }
+
+/// Total number of dimensions defined in this dataset.
+@inline(always)
+pub fn NetCdfView.dim_count(v: NetCdfView) -> u32 { v.dim_count }
+
+/// True iff an `UNLIMITED` (record) dimension is defined.
+@inline(always)
+pub fn NetCdfView.has_unlimited_dim(v: NetCdfView) -> bool { v.unlimited_dim_id is .Some(_) }
+
+/// Dimension ID of the `UNLIMITED` dimension, if defined.
+@inline(always)
+pub fn NetCdfView.unlimited_dim_id(v: NetCdfView) -> Option<u32> { v.unlimited_dim_id }
+
+/// Total number of global attributes.
+@inline(always)
+pub fn NetCdfView.global_attr_count(v: NetCdfView) -> u32 { v.gatt_count }
+
+/// Total number of variables.
+@inline(always)
+pub fn NetCdfView.var_count(v: NetCdfView) -> u32 { v.var_count }
+
+/// Number of `UNLIMITED` (record) variables.
+@inline(always)
+pub fn NetCdfView.record_var_count(v: NetCdfView) -> u32 { v.record_var_count }
+
+/// Effective byte stride between successive records on disk (`0` when no record vars exist).
+///
+/// Equals `padded_record_size` except for the Unidata NetCDF-3 §2.2 special case of a single
+/// `NC_BYTE`, `NC_CHAR`, or `NC_SHORT` record variable, where inter-record padding is omitted.
+@inline(always)
+pub fn NetCdfView.record_size(v: NetCdfView) -> u64 { v.record_size }
+
+/// Sum of 4-byte-padded `vsize` slabs across all record variables.
+@inline(always)
+pub fn NetCdfView.padded_record_size(v: NetCdfView) -> u64 { v.padded_record_size }
+
+/// True iff the Unidata NetCDF-3 §2.2 single-record-variable unpadded byte/char/short rule applies.
+@inline(always)
+pub fn NetCdfView.is_single_unpadded_record_var(v: NetCdfView) -> bool {
+    v.single_unpadded_record_var
+}
+
+/// Minimum `begin_offset` across record variables (or `header_end` if none).
+@inline(always)
+pub fn NetCdfView.first_record_begin(v: NetCdfView) -> u64 { v.first_record_begin }
+
+/// Raw underlying file bytes.
+@inline(always)
+pub fn NetCdfView.as_bytes(v: NetCdfView) -> [u8] from { v } { v.buf }
+
+/// Zero-alloc iterator over all dimensions.
+@inline(always)
+pub fn NetCdfView.dims(v: NetCdfView) -> DimIter from { v } {
+    DimIter {
+        buf: v.buf,
+        pos: v.dim_list_offset,
+        next_id: 0u32,
+        remaining: v.dim_count,
+        numrecs: v.numrecs,
+    }
+}
+
+/// Look up a dimension by zero-based `dim_id`.
+pub fn NetCdfView.dim_at(v: NetCdfView, dim_id: u32) -> Option<DimView> from { v } {
+    if dim_id >= v.dim_count {
+        return .None
+    }
+    let pos: u64 = v.dim_list_offset
+    let i: u32 = 0u32
+    while i < dim_id {
+        pos = skip_valid_name(v.buf, pos) + 4u64
+        i += 1u32
+    }
+    let nlen: u64 = load_u32_be(v.buf, pos).to_u64()
+    let name_start: u64 = pos + 4u64
+    let len_off: u64 = name_start + nlen + pad4_len(nlen)
+    let raw_len: u32 = load_u32_be(v.buf, len_off)
+    let is_unlim: bool = raw_len == 0u32
+    let resolved_len: u64 = if is_unlim { v.numrecs } else { raw_len.to_u64() }
+    .Some(DimView {
+        id: dim_id,
+        name: v.buf[name_start..name_start + nlen],
+        len: resolved_len,
+        raw_len,
+        is_unlimited: is_unlim,
+    })
+}
+
+/// Look up a dimension by exact byte name.
+pub fn NetCdfView.find_dim(v: NetCdfView, name: [u8]) -> Option<DimView> from { v } {
+    find_dim_in_buf(v.buf, v.dim_list_offset, 0u32, v.dim_count, v.numrecs, name)
+}
+
+/// Return the `UNLIMITED` dimension view if defined.
+pub fn NetCdfView.unlimited_dim(v: NetCdfView) -> Option<DimView> from { v } {
+    if v.unlimited_dim_id is .Some(uid) {
+        v.dim_at(uid)
+    } else {
+        .None
+    }
+}
+
+/// Zero-alloc iterator over all global attributes.
+@inline(always)
+pub fn NetCdfView.global_attrs(v: NetCdfView) -> AttrIter from { v } {
+    AttrIter {
+        buf: v.buf,
+        pos: v.gatt_list_offset,
+        remaining: v.gatt_count,
+    }
+}
+
+/// Find a global attribute by exact byte name.
+pub fn NetCdfView.find_global_attr(v: NetCdfView, name: [u8]) -> Option<AttrView> from { v } {
+    find_attr_in_buf(v.buf, v.gatt_list_offset, v.gatt_count, name)
+}
+
+/// Zero-alloc iterator over all variables.
+@inline(always)
+pub fn NetCdfView.vars(v: NetCdfView) -> VarIter from { v } {
+    VarIter {
+        buf: v.buf,
+        pos: v.var_list_offset,
+        next_id: 0u32,
+        remaining: v.var_count,
+        version: v.version,
+        dim_list_offset: v.dim_list_offset,
+        unlimited_dim_id: v.unlimited_dim_id,
+        numrecs: v.numrecs,
+        record_size: v.record_size,
+        dim_cache: v.dim_cache,
+        dim_cache_len: v.dim_cache_len,
+    }
+}
+
+/// Look up a variable by zero-based `var_id`.
+pub fn NetCdfView.var_at(v: NetCdfView, var_id: u32) -> Option<VarView> from { v } {
+    if var_id >= v.var_count {
+        return .None
+    }
+    let pos: u64 = v.var_list_offset
+    let i: u32 = 0u32
+    while i < var_id {
+        let ndims_off: u64 = skip_valid_name(v.buf, pos)
+        let ndims: u32 = load_u32_be(v.buf, ndims_off)
+        let vatt_off: u64 = ndims_off + 4u64 + ndims.to_u64() * 4u64
+        let (_, _, after_attrs): (u32, u64, u64) = skip_valid_attr_list(v.buf, vatt_off)
+        pos = after_attrs + 8u64 + v.version.offset_byte_size()
+        i += 1u32
+    }
+    let (view, _): (VarView, u64) = decode_var_entry(
+        v.buf,
+        pos,
+        var_id,
+        v.version,
+        v.dim_list_offset,
+        v.unlimited_dim_id,
+        v.numrecs,
+        v.record_size,
+        v.dim_cache,
+        v.dim_cache_len,
+    )
+    .Some(view)
+}
+
+/// Find a variable by exact byte name.
+pub fn NetCdfView.find_var(v: NetCdfView, name: [u8]) -> Option<VarView> from { v } {
+    find_var_in_buf(
+        v.buf,
+        v.var_list_offset,
+        0u32,
+        v.var_count,
+        v.version,
+        v.dim_list_offset,
+        v.unlimited_dim_id,
+        v.numrecs,
+        v.record_size,
+        v.dim_cache,
+        v.dim_cache_len,
+        name,
+    )
+}

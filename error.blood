@@ -1,0 +1,457 @@
+/// Zero-allocation error taxonomy (`NetCdfError`), format constants, NetCDF-3 types
+/// (`NcVersion`, `NcType`), Unidata default fill values, checked arithmetic, big-endian
+/// numeric loaders, and NetCDF-3 name validation shared across `netcdf_cdf`.
+///
+/// `NetCdfError`, `NcVersion`, and `NcType` are `@derive(Copy, Eq, Show)` so zero-alloc
+/// readers and `@budget(max_heap_allocs: 0)` callers never allocate on success or error.
+namespace netcdf_cdf
+
+// ---------------------------------------------------------------------------
+// Unidata NetCDF-3 Binary Format Constants
+// ---------------------------------------------------------------------------
+
+/// Magic header prefix bytes (`"CDF"`).
+pub const NC_MAGIC_0: u8 = 0x43u8 // 'C'
+pub const NC_MAGIC_1: u8 = 0x44u8 // 'D'
+pub const NC_MAGIC_2: u8 = 0x46u8 // 'F'
+
+/// Classic format version byte (`"CDF\x01"`, 32-bit offsets).
+pub const NC_VERSION_CLASSIC: u8 = 1u8
+/// 64-bit offset format version byte (`"CDF\x02"`, 64-bit offsets).
+pub const NC_VERSION_64BIT: u8 = 2u8
+
+/// Absent section tag (`ABSENT = ZERO ZERO`).
+pub const NC_ABSENT: u32 = 0u32
+/// Dimension list section tag (`NC_DIMENSION = 0x0000000A`).
+pub const NC_DIMENSION: u32 = 0x0000_000Au32
+/// Variable list section tag (`NC_VARIABLE = 0x0000000B`).
+pub const NC_VARIABLE: u32 = 0x0000_000Bu32
+/// Attribute list section tag (`NC_ATTRIBUTE = 0x0000000C`).
+pub const NC_ATTRIBUTE: u32 = 0x0000_000Cu32
+
+/// Indeterminate streaming `numrecs` sentinel (`2^32 - 1`).
+pub const NC_STREAMING: u32 = 0xFFFF_FFFFu32
+/// Indeterminate `vsize` sentinel when padded variable/slab size exceeds `i32::MAX` (`2^32 - 1`).
+pub const NC_VSIZE_INDETERMINATE: u32 = 0xFFFF_FFFFu32
+
+/// Maximum value of a NetCDF-3 `NON_NEG` 32-bit field (`2^31 - 1`).
+pub const NC_MAX_NON_NEG: u32 = 0x7FFF_FFFFu32
+/// Maximum value of a NetCDF-3 `NON_NEG_64` 64-bit offset (`2^63 - 1`).
+pub const NC_MAX_NON_NEG_64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+/// Maximum byte length of a NetCDF-3 identifier name (`NC_MAX_NAME`).
+pub const NC_MAX_NAME_SIZE: u64 = 256u64
+/// Maximum fixed dimension size (`i32::MAX - 3`).
+pub const NC_MAX_DIM_SIZE: u32 = 0x7FFF_FFFCu32
+/// Maximum number of dimensions per variable (`NC_MAX_VAR_DIMS`).
+pub const NC_MAX_VAR_DIMS: u32 = 1024u32
+
+// ---------------------------------------------------------------------------
+// Unidata NetCDF-3 Default Fill Values (`netcdf.h`)
+// ---------------------------------------------------------------------------
+
+/// Default fill value for `NC_BYTE` (`i8`, big-endian byte `[0x81]`).
+pub const NC_FILL_BYTE: i8 = -127i8
+/// Default fill value for `NC_CHAR` (`u8`, byte `[0x00]`).
+pub const NC_FILL_CHAR: u8 = 0u8
+/// Default fill value for `NC_SHORT` (`i16`, big-endian bytes `[0x80, 0x01]`).
+pub const NC_FILL_SHORT: i16 = -32767i16
+/// Default fill value for `NC_INT` (`i32`, big-endian bytes `[0x80, 0x00, 0x00, 0x01]`).
+pub const NC_FILL_INT: i32 = -2147483647i32
+/// Exact IEEE-754 big-endian bit pattern for `NC_FILL_FLOAT` (`9.9692099683868690e+36`).
+pub const NC_FILL_FLOAT_BITS: u32 = 0x7CF0_0000u32
+/// Exact IEEE-754 big-endian bit pattern for `NC_FILL_DOUBLE` (`9.9692099683868690e+36`).
+pub const NC_FILL_DOUBLE_BITS: u64 = 0x479E_0000_0000_0000u64
+
+/// Default fill value for `NC_FLOAT` (`f32`, exact bits `0x7CF00000`).
+@inline(always)
+pub fn nc_fill_f32() -> f32 {
+    std.f32.from_bits(NC_FILL_FLOAT_BITS)
+}
+
+/// Default fill value for `NC_DOUBLE` (`f64`, exact bits `0x479E000000000000`).
+@inline(always)
+pub fn nc_fill_f64() -> f64 {
+    std.f64.from_bits(NC_FILL_DOUBLE_BITS)
+}
+
+// ---------------------------------------------------------------------------
+// Format Version & Primitive Data Types
+// ---------------------------------------------------------------------------
+
+/// NetCDF-3 binary format variant.
+@derive(Copy, Eq, Show)
+pub enum NcVersion {
+    /// Classic format (`"CDF\x01"`, 32-bit big-endian variable begin offsets).
+    Classic
+    /// 64-bit Offset format (`"CDF\x02"`, 64-bit big-endian variable begin offsets).
+    Offset64Bit
+}
+
+/// Decode a raw version byte (`1` = Classic, `2` = Offset64Bit).
+@inline(always)
+pub fn NcVersion.from_raw(raw: u8) -> NcVersion fails { NetCdfError } {
+    if raw == NC_VERSION_CLASSIC {
+        .Classic
+    } else if raw == NC_VERSION_64BIT {
+        .Offset64Bit
+    } else {
+        fail .UnsupportedVersion { version: raw }
+    }
+}
+
+/// Encode `NcVersion` to its wire version byte (`1` or `2`).
+@inline(always)
+pub fn NcVersion.to_raw(v: NcVersion) -> u8 {
+    match v {
+        .Classic => NC_VERSION_CLASSIC,
+        .Offset64Bit => NC_VERSION_64BIT,
+    }
+}
+
+/// Byte width of variable `begin` offsets in the header (`4` for CDF-1, `8` for CDF-2).
+@inline(always)
+pub fn NcVersion.offset_byte_size(v: NcVersion) -> u64 {
+    match v {
+        .Classic => 4u64,
+        .Offset64Bit => 8u64,
+    }
+}
+
+/// All 6 NetCDF-3 primitive element types (`NC_BYTE` .. `NC_DOUBLE`).
+@derive(Copy, Eq, Show)
+pub enum NcType {
+    /// `NC_BYTE = 1` — 8-bit signed integer (`i8`).
+    Byte
+    /// `NC_CHAR = 2` — 8-bit character / unsigned byte (`u8`).
+    Char
+    /// `NC_SHORT = 3` — 16-bit big-endian signed integer (`i16`).
+    Short
+    /// `NC_INT = 4` — 32-bit big-endian signed integer (`i32`).
+    Int
+    /// `NC_FLOAT = 5` — 32-bit big-endian IEEE-754 float (`f32`).
+    Float
+    /// `NC_DOUBLE = 6` — 64-bit big-endian IEEE-754 double (`f64`).
+    Double
+}
+
+/// Decode a raw 32-bit wire `nc_type` tag (`1..=6`).
+@inline(always)
+pub fn NcType.from_raw(raw: u32, offset: u64) -> NcType fails { NetCdfError } {
+    match raw {
+        1u32 => .Byte,
+        2u32 => .Char,
+        3u32 => .Short,
+        4u32 => .Int,
+        5u32 => .Float,
+        6u32 => .Double,
+        _ => fail .InvalidNcType { raw, offset },
+    }
+}
+
+/// Encode `NcType` to its wire `u32` tag (`1..=6`).
+@inline(always)
+pub fn NcType.to_raw(t: NcType) -> u32 {
+    match t {
+        .Byte => 1u32,
+        .Char => 2u32,
+        .Short => 3u32,
+        .Int => 4u32,
+        .Float => 5u32,
+        .Double => 6u32,
+    }
+}
+
+/// Size in bytes of a single element of `t` (`1`, `1`, `2`, `4`, `4`, or `8`).
+@inline(always)
+pub fn NcType.byte_size(t: NcType) -> u64 {
+    match t {
+        .Byte => 1u64,
+        .Char => 1u64,
+        .Short => 2u64,
+        .Int => 4u64,
+        .Float => 4u64,
+        .Double => 8u64,
+    }
+}
+
+/// Canonical Unidata C API type macro name (`"NC_BYTE"` .. `"NC_DOUBLE"`).
+@inline(always)
+pub fn NcType.c_api_name(t: NcType) -> str {
+    match t {
+        .Byte => "NC_BYTE",
+        .Char => "NC_CHAR",
+        .Short => "NC_SHORT",
+        .Int => "NC_INT",
+        .Float => "NC_FLOAT",
+        .Double => "NC_DOUBLE",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Comprehensive zero-allocation error taxonomy for NetCDF-3 (CDF-1 / CDF-2)
+/// header validation, typed data reading, and canonical dataset writing.
+@derive(Copy, Eq, Show)
+pub enum NetCdfError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or NetCDF-3 format limits.
+    IntegerOverflow
+    /// Leading 3 bytes did not match `"CDF"` (`0x43 0x44 0x46`).
+    InvalidMagic
+    /// Format version byte was neither `1` (CDF-1 Classic) nor `2` (CDF-2 64-bit Offset).
+    UnsupportedVersion { pub version: u8 }
+    /// Header `numrecs` field was outside `0..=2^31-1` and not `STREAMING` (`0xFFFFFFFF`).
+    InvalidNumRecs { pub raw: u32 }
+    /// Section tag/count pair was neither `ABSENT` (`0, 0`) nor the expected section tag.
+    InvalidSectionTag { pub tag: u32, pub count: u32, pub offset: u64 }
+    /// A `NON_NEG` 32-bit field had its sign bit set (`> 0x7FFFFFFF`).
+    NegativeCount { pub raw: u32, pub offset: u64 }
+    /// One or more 4-byte alignment padding bytes in the header were non-zero.
+    InvalidZeroPadding { pub offset: u64 }
+    /// Dimension, attribute, or variable name was empty, over 256 bytes, invalid UTF-8, or illegal.
+    InvalidName { pub offset: u64 }
+    /// Header declared more than one `UNLIMITED` (`len == 0`) dimension.
+    MultipleUnlimitedDimensions { pub first_id: u32, pub second_id: u32 }
+    /// Wire `nc_type` code was outside `1..=6`.
+    InvalidNcType { pub raw: u32, pub offset: u64 }
+    /// Variable referenced a `dim_id >= dim_count`.
+    DimensionIdOutOfRange { pub dim_id: u32, pub dim_count: u32 }
+    /// Variable used the `UNLIMITED` dimension at a position other than index `0`.
+    UnlimitedDimNotFirst { pub dim_id: u32, pub position: u32 }
+    /// Variable declared more than `NC_MAX_VAR_DIMS` (`1024`) dimensions.
+    TooManyVarDims { pub count: u32, pub max: u32 }
+    /// Variable header `vsize` was neither 4-byte aligned nor `0xFFFFFFFF` (`INDETERMINATE`).
+    InvalidVsize { pub raw: u32, pub offset: u64 }
+    /// Variable `begin` offset was negative (`NON_NEG` violated) or pointed inside the header.
+    InvalidOffset { pub offset: u64 }
+    /// `STREAMING` file record region was not an exact multiple of the effective record size.
+    InvalidStreamingSize { pub available: u64, pub record_size: u64 }
+    /// Computed variable or record byte span extended beyond the input buffer.
+    DataOutOfBounds { pub offset: u64, pub length: u64, pub file_len: u64 }
+    /// Caller requested a typed read/iterator/write that does not match the item's `NcType`.
+    TypeMismatch { pub expected: NcType, pub actual: NcType }
+    /// Destination slice passed to `read_*_into` had fewer elements than required.
+    BufferTooSmall { pub needed: u64, pub provided: u64 }
+    /// Element index was `>= len`.
+    IndexOutOfBounds { pub index: u64, pub limit: u64 }
+    /// Record index was `>= num_records`.
+    RecordIndexOutOfBounds { pub record: u64, pub num_records: u64 }
+    /// Operation requires a fixed-size (non-record) variable.
+    NotFixedVariable
+    /// Operation requires an `UNLIMITED` (record) variable.
+    NotRecordVariable
+    /// Referenced variable ID or name was not found.
+    VariableNotFound
+    /// Duplicate dimension, attribute, or variable name in writer definition.
+    DuplicateName
+    /// Referenced dimension ID was not defined in the writer.
+    DimensionNotFound { pub dim_id: u32 }
+    /// Attempted to define a fixed-size dimension with length `0`.
+    ZeroFixedDimension
+    /// Fixed dimension length exceeded `NC_MAX_DIM_SIZE` (`i32::MAX - 3`).
+    DimensionTooLarge { pub len: u32 }
+    /// Data slice length supplied to writer did not match variable or record slab element count.
+    DataLengthMismatch { pub expected: u64, pub actual: u64 }
+    /// Computed variable offset exceeded 32-bit signed limit (`i32::MAX`) for CDF-1 Classic.
+    OffsetOverflowForClassic { pub offset: u64 }
+    /// Writer received invalid configuration or duplicate/inconsistent definition.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Checked Arithmetic & Padding Helpers
+// ---------------------------------------------------------------------------
+
+/// Checked `a + b`, failing with `NetCdfError.IntegerOverflow` on `u64` overflow.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NetCdfError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `a * b`, failing with `NetCdfError.IntegerOverflow` on `u64` overflow.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { NetCdfError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Number of padding bytes (`0..=3`) needed to align `n` up to a 4-byte boundary.
+@inline(always)
+pub fn pad4_len(n: u64) -> u64 {
+    let rem: u64 = n & 3u64
+    if rem == 0u64 { 0u64 } else { 4u64 - rem }
+}
+
+/// Checked alignment of `n` up to the next 4-byte boundary.
+@inline(always)
+pub fn align4_u64(n: u64) -> u64 fails { NetCdfError } {
+    checked_add_u64(n, pad4_len(n))?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Big-Endian Load Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn load_i8(buf: [u8], at: u64) -> i8 {
+    buf[at].to_i8()
+}
+
+@inline(always)
+pub fn load_i16_be(buf: [u8], at: u64) -> i16 {
+    std.bytes.load_u16_be(buf, at).to_i16()
+}
+
+@inline(always)
+pub fn load_u32_be(buf: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(buf, at)
+}
+
+@inline(always)
+pub fn load_i32_be(buf: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_be(buf, at).to_i32()
+}
+
+@inline(always)
+pub fn load_u64_be(buf: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_be(buf, at)
+}
+
+@inline(always)
+pub fn load_f32_be(buf: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(buf, at))
+}
+
+@inline(always)
+pub fn load_f64_be(buf: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(buf, at))
+}
+
+// ---------------------------------------------------------------------------
+// Slice Comparison & NetCDF-3 Name Validation (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation byte-slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate that `s` is strictly valid UTF-8 (RFC 3629) without allocating.
+pub fn is_valid_utf8(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = s[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                return false
+            }
+            let b1: u8 = s[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                return false
+            }
+            let b1: u8 = s[i + 1u64]
+            let b2: u8 = s[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                return false
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                return false
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n {
+                return false
+            }
+            let b1: u8 = s[i + 1u64]
+            let b2: u8 = s[i + 2u64]
+            let b3: u8 = s[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                return false
+            }
+            if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+/// NetCDF-3 `special1` (`_ . @ + -`) or `special2` (printable ASCII excluding `/`).
+@inline(always)
+priv fn is_netcdf_body_ascii(b: u8) -> bool {
+    // Printable ASCII 0x20..=0x7E except '/' (0x2F)
+    b >= 0x20u8 && b <= 0x7Eu8 && b != 0x2Fu8
+}
+
+/// Check whether `name` conforms to the Unidata NetCDF-3 naming convention:
+/// non-empty, `<= 256` bytes, valid UTF-8, starting with `[A-Za-z0-9_]` or a multi-byte
+/// UTF-8 sequence, followed by printable ASCII (excluding `/`) or valid UTF-8 bytes.
+pub fn is_valid_name(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > NC_MAX_NAME_SIZE {
+        return false
+    }
+    if !is_valid_utf8(name) {
+        return false
+    }
+    let first: u8 = name[0u64]
+    if first < 0x80u8 && !(is_ascii_alnum(first) || first == 95u8) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = name[i]
+        if b < 0x80u8 && !is_netcdf_body_ascii(b) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

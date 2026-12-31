@@ -1,0 +1,1180 @@
+/// Canonical Unidata NetCDF-3 writer (`NetCdfWriter`) generating CDF-1 Classic (`"CDF\x01"`)
+/// and CDF-2 64-bit Offset (`"CDF\x02"`) binary files over `std.bytes.Bytes`.
+///
+/// Emits spec-compliant headers with 4-byte zero-padded names and attributes (all 6 NetCDF-3
+/// types), fixed-size and `UNLIMITED` record variables with canonical `NC_FILL_*` default fill
+/// values and padding, optional `STREAMING` (`0xFFFFFFFF`) `numrecs`, and exact Unidata
+/// NetCDF-3 §2.2 single-record-variable unpadded byte/char/short layout.
+namespace netcdf_cdf
+
+priv struct WriterDim {
+    name: std.bytes.Bytes
+    len: u32
+    is_unlimited: bool
+}
+
+priv struct WriterAttr {
+    name: std.bytes.Bytes
+    nc_type: NcType
+    elem_count: u32
+    raw_be: std.bytes.Bytes
+}
+
+priv struct WriterVar {
+    name: std.bytes.Bytes
+    nc_type: NcType
+    dim_ids: Vec<u32>
+    attrs: Vec<WriterAttr>
+    is_record_var: bool
+    slab_elems: u64
+    /// Pre-encoded big-endian bytes for all elements (`total_elems * elem_size`), lazily
+    /// populated with `NC_FILL_*` on first partial write or at `finish_bytes()`.
+    data_be: std.bytes.Bytes
+    has_data: bool
+}
+
+/// Canonical writer for Unidata NetCDF-3 Classic (CDF-1) and 64-bit Offset (CDF-2) files.
+pub struct NetCdfWriter {
+    priv version: NcVersion
+    priv dims: Vec<WriterDim>
+    priv unlimited_dim_id: Option<u32>
+    priv num_records: u32
+    priv streaming: bool
+    priv header_min_size: u64
+    priv global_attrs: Vec<WriterAttr>
+    priv vars: Vec<WriterVar>
+}
+
+// ---------------------------------------------------------------------------
+// Internal Encoding Helpers
+// ---------------------------------------------------------------------------
+
+priv fn copy_slice_to_bytes(src: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    b
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Push one big-endian NetCDF-3 default fill value for `nc_type`.
+priv fn push_fill_elem(mut out: std.bytes.Bytes, nc_type: NcType) {
+    match nc_type {
+        .Byte => out.push_byte(NC_FILL_BYTE.to_u8()),
+        .Char => out.push_byte(NC_FILL_CHAR),
+        .Short => out.push_u16_be(NC_FILL_SHORT.to_u16()),
+        .Int => out.push_u32_be(NC_FILL_INT.to_u32()),
+        .Float => out.push_u32_be(NC_FILL_FLOAT_BITS),
+        .Double => out.push_u64_be(NC_FILL_DOUBLE_BITS),
+    }
+}
+
+/// Push `count` big-endian NetCDF-3 default fill elements for `nc_type`.
+priv fn push_fill_elems(mut out: std.bytes.Bytes, nc_type: NcType, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        push_fill_elem(mut out, nc_type)
+        i += 1u64
+    }
+}
+
+/// Push `pad` variable-data padding bytes using the canonical NetCDF-3 fill pattern
+/// (matching Unidata `libnetcdf-c` and `netcdf3 0.6.1`: `0x81` for `NC_BYTE`, `0x00` for
+/// `NC_CHAR`, `[0x80, 0x01]` for `NC_SHORT`).
+priv fn push_var_pad_bytes(mut out: std.bytes.Bytes, nc_type: NcType, pad: u64) {
+    if pad == 0u64 {
+        return
+    }
+    match nc_type {
+        .Byte => {
+            let i: u64 = 0u64
+            while i < pad {
+                out.push_byte(NC_FILL_BYTE.to_u8())
+                i += 1u64
+            }
+        }
+        .Char => push_zero_bytes(mut out, pad),
+        .Short => {
+            // pad for 2-byte NC_SHORT is always 2 bytes ([0x80, 0x01])
+            let i: u64 = 0u64
+            while i < pad {
+                let b: u8 = if (i & 1u64) == 0u64 { 0x80u8 } else { 0x01u8 }
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+        .Int | .Float | .Double => push_zero_bytes(mut out, pad),
+    }
+}
+
+priv fn write_name_padded(mut out: std.bytes.Bytes, name: [u8]) {
+    out.push_u32_be(name.len().to_u32())
+    out.push_bytes(name)
+    push_zero_bytes(mut out, pad4_len(name.len()))
+}
+
+priv fn name_wire_size(name_len: u64) -> u64 {
+    4u64 + name_len + pad4_len(name_len)
+}
+
+priv fn attrs_wire_size(attrs: Vec<WriterAttr>) -> u64 {
+    if attrs.len() == 0u64 {
+        return 8u64
+    }
+    let sz: u64 = 8u64
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let alen: u64 = attrs[i].raw_be.len()
+        sz = sz + name_wire_size(attrs[i].name.len()) + 8u64 + alen + pad4_len(alen)
+        i += 1u64
+    }
+    sz
+}
+
+priv fn write_attrs_section(mut out: std.bytes.Bytes, attrs: Vec<WriterAttr>) {
+    if attrs.len() == 0u64 {
+        out.push_u32_be(NC_ABSENT)
+        out.push_u32_be(0u32)
+        return
+    }
+    out.push_u32_be(NC_ATTRIBUTE)
+    out.push_u32_be(attrs.len().to_u32())
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        write_name_padded(mut out, attrs[i].name.view_of())
+        out.push_u32_be(attrs[i].nc_type.to_raw())
+        out.push_u32_be(attrs[i].elem_count)
+        let raw: [u8] = attrs[i].raw_be.view_of()
+        out.push_bytes(raw)
+        // Header attribute values are ALWAYS 0x00 padded per Unidata NetCDF-3 §2.2
+        push_zero_bytes(mut out, pad4_len(raw.len()))
+        i += 1u64
+    }
+}
+
+priv fn make_attr_i8(name: [u8], vals: [i8]) -> WriterAttr fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if vals.len() > NC_MAX_NON_NEG.to_u64() {
+        fail .IntegerOverflow
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        raw.push_byte(vals[i].to_u8())
+        i += 1u64
+    }
+    WriterAttr {
+        name: copy_slice_to_bytes(name),
+        nc_type: .Byte,
+        elem_count: vals.len().to_u32(),
+        raw_be: move raw,
+    }
+}
+
+priv fn make_attr_char(name: [u8], vals: [u8]) -> WriterAttr fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if vals.len() > NC_MAX_NON_NEG.to_u64() {
+        fail .IntegerOverflow
+    }
+    WriterAttr {
+        name: copy_slice_to_bytes(name),
+        nc_type: .Char,
+        elem_count: vals.len().to_u32(),
+        raw_be: copy_slice_to_bytes(vals),
+    }
+}
+
+priv fn make_attr_i16(name: [u8], vals: [i16]) -> WriterAttr fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if vals.len() > NC_MAX_NON_NEG.to_u64() {
+        fail .IntegerOverflow
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        raw.push_u16_be(vals[i].to_u16())
+        i += 1u64
+    }
+    WriterAttr {
+        name: copy_slice_to_bytes(name),
+        nc_type: .Short,
+        elem_count: vals.len().to_u32(),
+        raw_be: move raw,
+    }
+}
+
+priv fn make_attr_i32(name: [u8], vals: [i32]) -> WriterAttr fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if vals.len() > NC_MAX_NON_NEG.to_u64() {
+        fail .IntegerOverflow
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        raw.push_u32_be(vals[i].to_u32())
+        i += 1u64
+    }
+    WriterAttr {
+        name: copy_slice_to_bytes(name),
+        nc_type: .Int,
+        elem_count: vals.len().to_u32(),
+        raw_be: move raw,
+    }
+}
+
+priv fn make_attr_f32(name: [u8], vals: [f32]) -> WriterAttr fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if vals.len() > NC_MAX_NON_NEG.to_u64() {
+        fail .IntegerOverflow
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        raw.push_u32_be(vals[i].to_bits())
+        i += 1u64
+    }
+    WriterAttr {
+        name: copy_slice_to_bytes(name),
+        nc_type: .Float,
+        elem_count: vals.len().to_u32(),
+        raw_be: move raw,
+    }
+}
+
+priv fn make_attr_f64(name: [u8], vals: [f64]) -> WriterAttr fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if vals.len() > NC_MAX_NON_NEG.to_u64() {
+        fail .IntegerOverflow
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        raw.push_u64_be(vals[i].to_bits())
+        i += 1u64
+    }
+    WriterAttr {
+        name: copy_slice_to_bytes(name),
+        nc_type: .Double,
+        elem_count: vals.len().to_u32(),
+        raw_be: move raw,
+    }
+}
+
+priv fn has_duplicate_attr(attrs: Vec<WriterAttr>, name: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if slice_eq(attrs[i].name.view_of(), name) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Ensure `var.data_be` is allocated and pre-filled with NetCDF-3 default fill values.
+priv fn ensure_var_data_filled(mut w: NetCdfWriter, vid: u64) fails { NetCdfError } {
+    if w.vars[vid].has_data {
+        return
+    }
+    let nrecs: u64 = if w.vars[vid].is_record_var { w.num_records.to_u64() } else { 1u64 }
+    let total_elems: u64 = checked_mul_u64(w.vars[vid].slab_elems, nrecs)?
+    let elem_sz: u64 = w.vars[vid].nc_type.byte_size()
+    let total_bytes: u64 = checked_mul_u64(total_elems, elem_sz)?
+    let filled: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    push_fill_elems(mut filled, w.vars[vid].nc_type, total_elems)
+    w.vars[vid].data_be = move filled
+    w.vars[vid].has_data = true
+}
+
+/// Overwrite byte range `[start..start + src.len()]` inside `buf`.
+priv fn patch_bytes(mut buf: std.bytes.Bytes, start: u64, src: [u8]) {
+    let raw: Vec<u8> = buf.into_vec()
+    let i: u64 = 0u64
+    while i < src.len() {
+        raw[start + i] = src[i]
+        i += 1u64
+    }
+    let rebuilt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    rebuilt.push_bytes(raw.view_of())
+    buf = move rebuilt
+}
+
+// ---------------------------------------------------------------------------
+// NetCdfWriter Public API
+// ---------------------------------------------------------------------------
+
+/// Create a new `NetCdfWriter` targeting `version` (`Classic` CDF-1 or `Offset64Bit` CDF-2).
+pub fn NetCdfWriter.new(version: NcVersion) -> NetCdfWriter {
+    NetCdfWriter {
+        version,
+        dims: Vec.new<WriterDim>(),
+        unlimited_dim_id: .None,
+        num_records: 0u32,
+        streaming: false,
+        header_min_size: 0u64,
+        global_attrs: Vec.new<WriterAttr>(),
+        vars: Vec.new<WriterVar>(),
+    }
+}
+
+/// Convenience constructor for CDF-1 Classic (`"CDF\x01"`).
+pub fn NetCdfWriter.classic() -> NetCdfWriter {
+    NetCdfWriter.new(.Classic)
+}
+
+/// Convenience constructor for CDF-2 64-bit Offset (`"CDF\x02"`).
+pub fn NetCdfWriter.offset64() -> NetCdfWriter {
+    NetCdfWriter.new(.Offset64Bit)
+}
+
+/// Enable or disable writing `STREAMING` (`0xFFFFFFFF`) in the header `numrecs` field.
+pub fn NetCdfWriter.set_streaming(mut w: NetCdfWriter, streaming: bool) {
+    w.streaming = streaming
+}
+
+/// Set an optional minimum byte size reserved for the header (zero-padded to 4-byte boundary).
+pub fn NetCdfWriter.set_header_min_size(mut w: NetCdfWriter, min_bytes: u64) {
+    w.header_min_size = min_bytes
+}
+
+/// Add a fixed-size dimension (`1 <= len <= NC_MAX_DIM_SIZE`), returning its zero-based `dim_id`.
+pub fn NetCdfWriter.add_dim(mut w: NetCdfWriter, name: [u8], len: u32) -> u32 fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if len == 0u32 {
+        fail .ZeroFixedDimension
+    }
+    if len > NC_MAX_DIM_SIZE {
+        fail .DimensionTooLarge { len }
+    }
+    let i: u64 = 0u64
+    while i < w.dims.len() {
+        if slice_eq(w.dims[i].name.view_of(), name) {
+            fail .DuplicateName
+        }
+        i += 1u64
+    }
+    let id: u32 = w.dims.len().to_u32()
+    w.dims.push(WriterDim {
+        name: copy_slice_to_bytes(name),
+        len,
+        is_unlimited: false,
+    })
+    id
+}
+
+/// Add the single `UNLIMITED` (record) dimension with `num_records` records (`<= i32::MAX`).
+pub fn NetCdfWriter.add_unlimited_dim(
+    mut w: NetCdfWriter,
+    name: [u8],
+    num_records: u32,
+) -> u32 fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if num_records > NC_MAX_NON_NEG {
+        fail .InvalidNumRecs { raw: num_records }
+    }
+    if w.unlimited_dim_id is .Some(first_id) {
+        fail .MultipleUnlimitedDimensions { first_id, second_id: w.dims.len().to_u32() }
+    }
+    let i: u64 = 0u64
+    while i < w.dims.len() {
+        if slice_eq(w.dims[i].name.view_of(), name) {
+            fail .DuplicateName
+        }
+        i += 1u64
+    }
+    let id: u32 = w.dims.len().to_u32()
+    w.dims.push(WriterDim {
+        name: copy_slice_to_bytes(name),
+        len: 0u32,
+        is_unlimited: true,
+    })
+    w.unlimited_dim_id = .Some(id)
+    w.num_records = num_records
+    id
+}
+
+// -- Global attributes (all 6 NetCDF-3 types) --
+
+pub fn NetCdfWriter.add_global_attr_i8(mut w: NetCdfWriter, name: [u8], vals: [i8]) fails { NetCdfError } {
+    if has_duplicate_attr(w.global_attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_i8(name, vals)?
+    w.global_attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_global_attr_char(mut w: NetCdfWriter, name: [u8], vals: [u8]) fails { NetCdfError } {
+    if has_duplicate_attr(w.global_attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_char(name, vals)?
+    w.global_attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_global_attr_i16(mut w: NetCdfWriter, name: [u8], vals: [i16]) fails { NetCdfError } {
+    if has_duplicate_attr(w.global_attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_i16(name, vals)?
+    w.global_attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_global_attr_i32(mut w: NetCdfWriter, name: [u8], vals: [i32]) fails { NetCdfError } {
+    if has_duplicate_attr(w.global_attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_i32(name, vals)?
+    w.global_attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_global_attr_f32(mut w: NetCdfWriter, name: [u8], vals: [f32]) fails { NetCdfError } {
+    if has_duplicate_attr(w.global_attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_f32(name, vals)?
+    w.global_attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_global_attr_f64(mut w: NetCdfWriter, name: [u8], vals: [f64]) fails { NetCdfError } {
+    if has_duplicate_attr(w.global_attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_f64(name, vals)?
+    w.global_attrs.push(move a)
+}
+
+// -- Variable definition & per-variable attributes --
+
+/// Define a fixed-size or `UNLIMITED` record variable, returning its zero-based `var_id`.
+pub fn NetCdfWriter.add_var(
+    mut w: NetCdfWriter,
+    name: [u8],
+    nc_type: NcType,
+    dim_ids: [u32],
+) -> u32 fails { NetCdfError } {
+    if !is_valid_name(name) {
+        fail .InvalidName { offset: 0u64 }
+    }
+    if dim_ids.len() > NC_MAX_VAR_DIMS.to_u64() {
+        fail .TooManyVarDims { count: dim_ids.len().to_u32(), max: NC_MAX_VAR_DIMS }
+    }
+    let i: u64 = 0u64
+    while i < w.vars.len() {
+        if slice_eq(w.vars[i].name.view_of(), name) {
+            fail .DuplicateName
+        }
+        i += 1u64
+    }
+
+    let is_record_var: bool = false
+    let slab_elems: u64 = 1u64
+    let ids_vec: Vec<u32> = Vec.with_capacity<u32>(dim_ids.len())
+    let d: u64 = 0u64
+    while d < dim_ids.len() {
+        let did: u32 = dim_ids[d]
+        if did.to_u64() >= w.dims.len() {
+            fail .DimensionNotFound { dim_id: did }
+        }
+        if w.dims[did.to_u64()].is_unlimited {
+            if d != 0u64 {
+                fail .UnlimitedDimNotFirst { dim_id: did, position: d.to_u32() }
+            }
+            is_record_var = true
+        } else {
+            slab_elems = checked_mul_u64(slab_elems, w.dims[did.to_u64()].len.to_u64())?
+        }
+        ids_vec.push(did)
+        d += 1u64
+    }
+
+    // Verify total bytes won't overflow u64
+    let raw_slab: u64 = checked_mul_u64(slab_elems, nc_type.byte_size())?
+    let _ = align4_u64(raw_slab)?
+    if is_record_var {
+        let _ = checked_mul_u64(slab_elems, w.num_records.to_u64())?
+    }
+
+    let id: u32 = w.vars.len().to_u32()
+    w.vars.push(WriterVar {
+        name: copy_slice_to_bytes(name),
+        nc_type,
+        dim_ids: move ids_vec,
+        attrs: Vec.new<WriterAttr>(),
+        is_record_var,
+        slab_elems,
+        data_be: std.bytes.Bytes.new(),
+        has_data: false,
+    })
+    id
+}
+
+pub fn NetCdfWriter.add_var_attr_i8(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    name: [u8],
+    vals: [i8],
+) fails { NetCdfError } {
+    if var_id.to_u64() >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if has_duplicate_attr(w.vars[var_id.to_u64()].attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_i8(name, vals)?
+    w.vars[var_id.to_u64()].attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_var_attr_char(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    name: [u8],
+    vals: [u8],
+) fails { NetCdfError } {
+    if var_id.to_u64() >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if has_duplicate_attr(w.vars[var_id.to_u64()].attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_char(name, vals)?
+    w.vars[var_id.to_u64()].attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_var_attr_i16(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    name: [u8],
+    vals: [i16],
+) fails { NetCdfError } {
+    if var_id.to_u64() >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if has_duplicate_attr(w.vars[var_id.to_u64()].attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_i16(name, vals)?
+    w.vars[var_id.to_u64()].attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_var_attr_i32(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    name: [u8],
+    vals: [i32],
+) fails { NetCdfError } {
+    if var_id.to_u64() >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if has_duplicate_attr(w.vars[var_id.to_u64()].attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_i32(name, vals)?
+    w.vars[var_id.to_u64()].attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_var_attr_f32(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    name: [u8],
+    vals: [f32],
+) fails { NetCdfError } {
+    if var_id.to_u64() >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if has_duplicate_attr(w.vars[var_id.to_u64()].attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_f32(name, vals)?
+    w.vars[var_id.to_u64()].attrs.push(move a)
+}
+
+pub fn NetCdfWriter.add_var_attr_f64(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    name: [u8],
+    vals: [f64],
+) fails { NetCdfError } {
+    if var_id.to_u64() >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if has_duplicate_attr(w.vars[var_id.to_u64()].attrs, name) {
+        fail .DuplicateName
+    }
+    let a: WriterAttr = make_attr_f64(name, vals)?
+    w.vars[var_id.to_u64()].attrs.push(move a)
+}
+
+// -- Variable data setters (full variable, all 6 types) --
+
+priv fn var_expected_elems(w: NetCdfWriter, vid: u64) -> u64 {
+    if w.vars[vid].is_record_var {
+        w.vars[vid].slab_elems * w.num_records.to_u64()
+    } else {
+        w.vars[vid].slab_elems
+    }
+}
+
+pub fn NetCdfWriter.set_var_i8(mut w: NetCdfWriter, var_id: u32, vals: [i8]) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if w.vars[vid].nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: w.vars[vid].nc_type }
+    }
+    let expected: u64 = var_expected_elems(w, vid)
+    if vals.len() != expected {
+        fail .DataLengthMismatch { expected, actual: vals.len() }
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        enc.push_byte(vals[i].to_u8())
+        i += 1u64
+    }
+    w.vars[vid].data_be = move enc
+    w.vars[vid].has_data = true
+}
+
+pub fn NetCdfWriter.set_var_chars(mut w: NetCdfWriter, var_id: u32, vals: [u8]) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if w.vars[vid].nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: w.vars[vid].nc_type }
+    }
+    let expected: u64 = var_expected_elems(w, vid)
+    if vals.len() != expected {
+        fail .DataLengthMismatch { expected, actual: vals.len() }
+    }
+    w.vars[vid].data_be = copy_slice_to_bytes(vals)
+    w.vars[vid].has_data = true
+}
+
+pub fn NetCdfWriter.set_var_i16(mut w: NetCdfWriter, var_id: u32, vals: [i16]) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if w.vars[vid].nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: w.vars[vid].nc_type }
+    }
+    let expected: u64 = var_expected_elems(w, vid)
+    if vals.len() != expected {
+        fail .DataLengthMismatch { expected, actual: vals.len() }
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        enc.push_u16_be(vals[i].to_u16())
+        i += 1u64
+    }
+    w.vars[vid].data_be = move enc
+    w.vars[vid].has_data = true
+}
+
+pub fn NetCdfWriter.set_var_i32(mut w: NetCdfWriter, var_id: u32, vals: [i32]) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if w.vars[vid].nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: w.vars[vid].nc_type }
+    }
+    let expected: u64 = var_expected_elems(w, vid)
+    if vals.len() != expected {
+        fail .DataLengthMismatch { expected, actual: vals.len() }
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        enc.push_u32_be(vals[i].to_u32())
+        i += 1u64
+    }
+    w.vars[vid].data_be = move enc
+    w.vars[vid].has_data = true
+}
+
+pub fn NetCdfWriter.set_var_f32(mut w: NetCdfWriter, var_id: u32, vals: [f32]) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if w.vars[vid].nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: w.vars[vid].nc_type }
+    }
+    let expected: u64 = var_expected_elems(w, vid)
+    if vals.len() != expected {
+        fail .DataLengthMismatch { expected, actual: vals.len() }
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        enc.push_u32_be(vals[i].to_bits())
+        i += 1u64
+    }
+    w.vars[vid].data_be = move enc
+    w.vars[vid].has_data = true
+}
+
+pub fn NetCdfWriter.set_var_f64(mut w: NetCdfWriter, var_id: u32, vals: [f64]) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if w.vars[vid].nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: w.vars[vid].nc_type }
+    }
+    let expected: u64 = var_expected_elems(w, vid)
+    if vals.len() != expected {
+        fail .DataLengthMismatch { expected, actual: vals.len() }
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        enc.push_u64_be(vals[i].to_bits())
+        i += 1u64
+    }
+    w.vars[vid].data_be = move enc
+    w.vars[vid].has_data = true
+}
+
+// -- Per-record setters (unwritten records keep NC_FILL_* defaults) --
+
+pub fn NetCdfWriter.set_var_record_i8(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    record_idx: u32,
+    vals: [i8],
+) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if !w.vars[vid].is_record_var {
+        fail .NotRecordVariable
+    }
+    if w.vars[vid].nc_type != .Byte {
+        fail .TypeMismatch { expected: .Byte, actual: w.vars[vid].nc_type }
+    }
+    if record_idx >= w.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx.to_u64(), num_records: w.num_records.to_u64() }
+    }
+    if vals.len() != w.vars[vid].slab_elems {
+        fail .DataLengthMismatch { expected: w.vars[vid].slab_elems, actual: vals.len() }
+    }
+    ensure_var_data_filled(mut w, vid)?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        slab.push_byte(vals[i].to_u8())
+        i += 1u64
+    }
+    let start: u64 = record_idx.to_u64() * w.vars[vid].slab_elems
+    patch_bytes(mut w.vars[vid].data_be, start, slab.view_of())
+}
+
+pub fn NetCdfWriter.set_var_record_chars(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    record_idx: u32,
+    vals: [u8],
+) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if !w.vars[vid].is_record_var {
+        fail .NotRecordVariable
+    }
+    if w.vars[vid].nc_type != .Char {
+        fail .TypeMismatch { expected: .Char, actual: w.vars[vid].nc_type }
+    }
+    if record_idx >= w.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx.to_u64(), num_records: w.num_records.to_u64() }
+    }
+    if vals.len() != w.vars[vid].slab_elems {
+        fail .DataLengthMismatch { expected: w.vars[vid].slab_elems, actual: vals.len() }
+    }
+    ensure_var_data_filled(mut w, vid)?
+    let start: u64 = record_idx.to_u64() * w.vars[vid].slab_elems
+    patch_bytes(mut w.vars[vid].data_be, start, vals)
+}
+
+pub fn NetCdfWriter.set_var_record_i16(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    record_idx: u32,
+    vals: [i16],
+) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if !w.vars[vid].is_record_var {
+        fail .NotRecordVariable
+    }
+    if w.vars[vid].nc_type != .Short {
+        fail .TypeMismatch { expected: .Short, actual: w.vars[vid].nc_type }
+    }
+    if record_idx >= w.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx.to_u64(), num_records: w.num_records.to_u64() }
+    }
+    if vals.len() != w.vars[vid].slab_elems {
+        fail .DataLengthMismatch { expected: w.vars[vid].slab_elems, actual: vals.len() }
+    }
+    ensure_var_data_filled(mut w, vid)?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        slab.push_u16_be(vals[i].to_u16())
+        i += 1u64
+    }
+    let start: u64 = record_idx.to_u64() * w.vars[vid].slab_elems * 2u64
+    patch_bytes(mut w.vars[vid].data_be, start, slab.view_of())
+}
+
+pub fn NetCdfWriter.set_var_record_i32(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    record_idx: u32,
+    vals: [i32],
+) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if !w.vars[vid].is_record_var {
+        fail .NotRecordVariable
+    }
+    if w.vars[vid].nc_type != .Int {
+        fail .TypeMismatch { expected: .Int, actual: w.vars[vid].nc_type }
+    }
+    if record_idx >= w.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx.to_u64(), num_records: w.num_records.to_u64() }
+    }
+    if vals.len() != w.vars[vid].slab_elems {
+        fail .DataLengthMismatch { expected: w.vars[vid].slab_elems, actual: vals.len() }
+    }
+    ensure_var_data_filled(mut w, vid)?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        slab.push_u32_be(vals[i].to_u32())
+        i += 1u64
+    }
+    let start: u64 = record_idx.to_u64() * w.vars[vid].slab_elems * 4u64
+    patch_bytes(mut w.vars[vid].data_be, start, slab.view_of())
+}
+
+pub fn NetCdfWriter.set_var_record_f32(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    record_idx: u32,
+    vals: [f32],
+) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if !w.vars[vid].is_record_var {
+        fail .NotRecordVariable
+    }
+    if w.vars[vid].nc_type != .Float {
+        fail .TypeMismatch { expected: .Float, actual: w.vars[vid].nc_type }
+    }
+    if record_idx >= w.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx.to_u64(), num_records: w.num_records.to_u64() }
+    }
+    if vals.len() != w.vars[vid].slab_elems {
+        fail .DataLengthMismatch { expected: w.vars[vid].slab_elems, actual: vals.len() }
+    }
+    ensure_var_data_filled(mut w, vid)?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        slab.push_u32_be(vals[i].to_bits())
+        i += 1u64
+    }
+    let start: u64 = record_idx.to_u64() * w.vars[vid].slab_elems * 4u64
+    patch_bytes(mut w.vars[vid].data_be, start, slab.view_of())
+}
+
+pub fn NetCdfWriter.set_var_record_f64(
+    mut w: NetCdfWriter,
+    var_id: u32,
+    record_idx: u32,
+    vals: [f64],
+) fails { NetCdfError } {
+    let vid: u64 = var_id.to_u64()
+    if vid >= w.vars.len() {
+        fail .VariableNotFound
+    }
+    if !w.vars[vid].is_record_var {
+        fail .NotRecordVariable
+    }
+    if w.vars[vid].nc_type != .Double {
+        fail .TypeMismatch { expected: .Double, actual: w.vars[vid].nc_type }
+    }
+    if record_idx >= w.num_records {
+        fail .RecordIndexOutOfBounds { record: record_idx.to_u64(), num_records: w.num_records.to_u64() }
+    }
+    if vals.len() != w.vars[vid].slab_elems {
+        fail .DataLengthMismatch { expected: w.vars[vid].slab_elems, actual: vals.len() }
+    }
+    ensure_var_data_filled(mut w, vid)?
+    let slab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        slab.push_u64_be(vals[i].to_bits())
+        i += 1u64
+    }
+    let start: u64 = record_idx.to_u64() * w.vars[vid].slab_elems * 8u64
+    patch_bytes(mut w.vars[vid].data_be, start, slab.view_of())
+}
+
+// -- Serialization (`finish_bytes` / `finish`) --
+
+priv fn compute_header_size(w: NetCdfWriter) -> u64 {
+    // magic (4B) + numrecs (4B)
+    let sz: u64 = 8u64
+    // dim_list
+    if w.dims.len() == 0u64 {
+        sz += 8u64
+    } else {
+        sz += 8u64
+        let i: u64 = 0u64
+        while i < w.dims.len() {
+            sz = sz + name_wire_size(w.dims[i].name.len()) + 4u64
+            i += 1u64
+        }
+    }
+    // gatt_list
+    sz += attrs_wire_size(w.global_attrs)
+    // var_list
+    if w.vars.len() == 0u64 {
+        sz += 8u64
+    } else {
+        sz += 8u64
+        let off_sz: u64 = w.version.offset_byte_size()
+        let v: u64 = 0u64
+        while v < w.vars.len() {
+            sz = sz
+                + name_wire_size(w.vars[v].name.len())
+                + 4u64
+                + w.vars[v].dim_ids.len() * 4u64
+                + attrs_wire_size(w.vars[v].attrs)
+                + 8u64
+                + off_sz
+            v += 1u64
+        }
+    }
+    sz
+}
+
+/// Serialize the complete NetCDF-3 file into `std.bytes.Bytes`.
+pub fn NetCdfWriter.finish_bytes(w: NetCdfWriter) -> std.bytes.Bytes fails { NetCdfError } {
+    let header_req: u64 = compute_header_size(w)
+    let header_base: u64 = if w.header_min_size > header_req { w.header_min_size } else { header_req }
+    let header_size: u64 = align4_u64(header_base)?
+    let header_pad: u64 = header_size - header_req
+
+    // Count record variables and compute begin offsets (fixed vars first, then record vars)
+    let nvars: u64 = w.vars.len()
+    let begins: Vec<u64> = Vec.with_capacity<u64>(nvars)
+    let vsizes: Vec<u32> = Vec.with_capacity<u32>(nvars)
+    let vi: u64 = 0u64
+    while vi < nvars {
+        begins.push(0u64)
+        vsizes.push(0u32)
+        vi += 1u64
+    }
+
+    let cur_off: u64 = header_size
+    let rec_var_count: u64 = 0u64
+    let only_rec_type: NcType = .Int
+
+    // Pass 1: fixed-size variables
+    vi = 0u64
+    while vi < nvars {
+        let raw_slab: u64 = checked_mul_u64(w.vars[vi].slab_elems, w.vars[vi].nc_type.byte_size())?
+        let padded_slab: u64 = align4_u64(raw_slab)?
+        vsizes[vi] = if padded_slab > NC_MAX_NON_NEG.to_u64() {
+            NC_VSIZE_INDETERMINATE
+        } else {
+            padded_slab.to_u32()
+        }
+        if !w.vars[vi].is_record_var {
+            if w.version == .Classic && cur_off > NC_MAX_NON_NEG.to_u64() {
+                fail .OffsetOverflowForClassic { offset: cur_off }
+            }
+            begins[vi] = cur_off
+            cur_off = checked_add_u64(cur_off, padded_slab)?
+        } else {
+            rec_var_count += 1u64
+            only_rec_type = w.vars[vi].nc_type
+        }
+        vi += 1u64
+    }
+
+    let single_unpadded_rec: bool = rec_var_count == 1u64 && only_rec_type.byte_size() < 4u64
+
+    // Pass 2: record variables
+    let rec_stride: u64 = 0u64
+    vi = 0u64
+    while vi < nvars {
+        if w.vars[vi].is_record_var {
+            if w.version == .Classic && cur_off > NC_MAX_NON_NEG.to_u64() {
+                fail .OffsetOverflowForClassic { offset: cur_off }
+            }
+            begins[vi] = cur_off
+            let raw_slab: u64 = checked_mul_u64(w.vars[vi].slab_elems, w.vars[vi].nc_type.byte_size())?
+            let step: u64 = if single_unpadded_rec { raw_slab } else { align4_u64(raw_slab)? }
+            cur_off = checked_add_u64(cur_off, step)?
+            rec_stride = checked_add_u64(rec_stride, step)?
+        }
+        vi += 1u64
+    }
+
+    let total_rec_bytes: u64 = if rec_var_count > 0u64 {
+        checked_mul_u64(rec_stride, w.num_records.to_u64())?
+    } else {
+        0u64
+    }
+    let fixed_end: u64 = cur_off - rec_stride
+    let est_size: u64 = checked_add_u64(fixed_end, total_rec_bytes)?
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_size)
+
+    // 1. Magic & version
+    out.push_byte(NC_MAGIC_0)
+    out.push_byte(NC_MAGIC_1)
+    out.push_byte(NC_MAGIC_2)
+    out.push_byte(w.version.to_raw())
+
+    // 2. numrecs
+    let numrecs_wire: u32 = if w.streaming { NC_STREAMING } else { w.num_records }
+    out.push_u32_be(numrecs_wire)
+
+    // 3. dim_list
+    if w.dims.len() == 0u64 {
+        out.push_u32_be(NC_ABSENT)
+        out.push_u32_be(0u32)
+    } else {
+        out.push_u32_be(NC_DIMENSION)
+        out.push_u32_be(w.dims.len().to_u32())
+        let di: u64 = 0u64
+        while di < w.dims.len() {
+            write_name_padded(mut out, w.dims[di].name.view_of())
+            let dlen: u32 = if w.dims[di].is_unlimited { 0u32 } else { w.dims[di].len }
+            out.push_u32_be(dlen)
+            di += 1u64
+        }
+    }
+
+    // 4. gatt_list
+    write_attrs_section(mut out, w.global_attrs)
+
+    // 5. var_list
+    if nvars == 0u64 {
+        out.push_u32_be(NC_ABSENT)
+        out.push_u32_be(0u32)
+    } else {
+        out.push_u32_be(NC_VARIABLE)
+        out.push_u32_be(nvars.to_u32())
+        vi = 0u64
+        while vi < nvars {
+            write_name_padded(mut out, w.vars[vi].name.view_of())
+            let ndims: u64 = w.vars[vi].dim_ids.len()
+            out.push_u32_be(ndims.to_u32())
+            let di: u64 = 0u64
+            while di < ndims {
+                out.push_u32_be(w.vars[vi].dim_ids[di])
+                di += 1u64
+            }
+            write_attrs_section(mut out, w.vars[vi].attrs)
+            out.push_u32_be(w.vars[vi].nc_type.to_raw())
+            out.push_u32_be(vsizes[vi])
+            match w.version {
+                .Classic => out.push_u32_be(begins[vi].to_u32()),
+                .Offset64Bit => out.push_u64_be(begins[vi]),
+            }
+            vi += 1u64
+        }
+    }
+
+    // Optional header zero padding
+    push_zero_bytes(mut out, header_pad)
+
+    // 6. Fixed-size variable data section
+    vi = 0u64
+    while vi < nvars {
+        if !w.vars[vi].is_record_var {
+            let elem_sz: u64 = w.vars[vi].nc_type.byte_size()
+            let raw_slab: u64 = w.vars[vi].slab_elems * elem_sz
+            if w.vars[vi].has_data {
+                out.push_bytes(w.vars[vi].data_be.view_of())
+            } else {
+                push_fill_elems(mut out, w.vars[vi].nc_type, w.vars[vi].slab_elems)
+            }
+            push_var_pad_bytes(mut out, w.vars[vi].nc_type, pad4_len(raw_slab))
+        }
+        vi += 1u64
+    }
+
+    // 7. Record variable data section (interleaved per record)
+    if rec_var_count > 0u64 {
+        let r: u64 = 0u64
+        let nrecs: u64 = w.num_records.to_u64()
+        while r < nrecs {
+            vi = 0u64
+            while vi < nvars {
+                if w.vars[vi].is_record_var {
+                    let elem_sz: u64 = w.vars[vi].nc_type.byte_size()
+                    let raw_slab: u64 = w.vars[vi].slab_elems * elem_sz
+                    if w.vars[vi].has_data {
+                        let start: u64 = r * raw_slab
+                        out.push_bytes(w.vars[vi].data_be.view_of()[start..start + raw_slab])
+                    } else {
+                        push_fill_elems(mut out, w.vars[vi].nc_type, w.vars[vi].slab_elems)
+                    }
+                    if !single_unpadded_rec {
+                        push_var_pad_bytes(mut out, w.vars[vi].nc_type, pad4_len(raw_slab))
+                    }
+                }
+                vi += 1u64
+            }
+            r += 1u64
+        }
+    }
+
+    out
+}
+
+/// Serialize the complete NetCDF-3 file into a `Vec<u8>`.
+pub fn NetCdfWriter.finish(w: NetCdfWriter) -> Vec<u8> fails { NetCdfError } {
+    w.finish_bytes()?.into_vec()
+}

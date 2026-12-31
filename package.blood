@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation binary codec for Unidata NetCDF-3 Classic (CDF-1 `"CDF\x01"`)
+/// and 64-bit Offset (CDF-2 `"CDF\x02"`) scientific N-D array datasets: full big-endian
+/// header parser with 4-byte padding validation, zero-alloc `@derive(Copy)` views & iterators
+/// (`NetCdfView`, `DimIter`, `AttrIter`, `VarIter`, `DimIdIter`, `VarI8Iter`, `VarCharIter`,
+/// `VarI16Iter`, `VarI32Iter`, `VarF32Iter`, `VarF64Iter`), fixed & `UNLIMITED` record
+/// variable direct decoding (including Unidata NetCDF-3 §2.2 single-record-variable
+/// unpadded layout and `STREAMING` record count resolution), and canonical CDF-1 / CDF-2
+/// writer (`NetCdfWriter`) with default NetCDF-3 fill values.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "netcdf_cdf"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
