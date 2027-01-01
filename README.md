@@ -1,8 +1,18 @@
 # `netcdf_cdf` — Pure Blood Zero-Alloc Unidata NetCDF-3 (CDF-1 & CDF-2) Scientific N-D Array Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/netcdf-cdf@v0.1.0 --name netcdf_cdf` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/netcdf-cdf/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/netcdf-cdf/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/netcdf-cdf@v0.1.0 --name netcdf_cdf`
+> **Docs & Benchmarks:** [blood-libs.github.io/netcdf-cdf/](https://blood-libs.github.io/netcdf-cdf/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.061 ms | 0.088 ms | **Blood 1.45× faster** |
+| WASM32 `Oz` gz | 5.9 KiB | 30.8 KiB | -81% |
+| Native ELF / RSS | 157.3 KiB / 1864 KiB | 365.3 KiB / 2516 KiB | -57% ELF |
+| LLVM Tests | 19/19 passed (1.11s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary codec for **Unidata NetCDF-3 Classic (`CDF\x01`, 32-bit offsets)**
 and **64-bit Offset (`CDF\x02`, 64-bit offsets)** scientific N-D array datasets in pure **Blood
