@@ -1,0 +1,25 @@
+# netcdf-cdf (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Unidata NetCDF-3 Classic (CDF-1) & 64-bit Offset (CDF-2) scientific N-D array codec: all 6 types, UNLIMITED records & NetCdfWriter
+
+- Version: v0.1.0
+- Package name: netcdf_cdf
+- Install: `blood pkg add github:Blood-Libs/netcdf-cdf@v0.1.0 --name netcdf_cdf`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/netcdf-cdf
+- Docs: https://blood-libs.github.io/netcdf-cdf/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.061 ms vs Rust 0.088 ms (1.45x Rust/Blood)
+- WASM32: Blood 0.073 ms vs Rust 0.097 ms
+- Native ELF: Blood 157.3 KiB vs Rust 365.3 KiB (-57%)
+- Peak RSS: Blood 1864 KiB vs Rust 2516 KiB (-26%)
+
+## Modules (4 source files, 5245 LOC, 16 pub fn)
+- `data.blood` (846 LOC, 0 pub fn, 6 pub types)
+- `error.blood` (457 LOC, 16 pub fn, 25 pub types)
+- `header.blood` (1357 LOC, 0 pub fn, 8 pub types)
+- `writer.blood` (1180 LOC, 0 pub fn, 1 pub types)
